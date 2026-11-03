@@ -1,4 +1,3 @@
-
 from sentence_transformers import SentenceTransformer
 from chromadb_vector_store import collection
 
@@ -6,12 +5,13 @@ model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
 
 def retrieve_chunks(question, n_results=5):
-
     total_chunks = collection.count()
 
     if total_chunks == 0:
-        print("No chunks found")
-        return None
+        return {
+            "documents": [[]],
+            "metadatas": [[]]
+        }
 
     query_embedding = model.encode(question).tolist()
 
@@ -21,26 +21,21 @@ def retrieve_chunks(question, n_results=5):
         include=["documents", "metadatas"]
     )
 
-    # Keep the original search results with their actual IDs
     retrieved_chunks = list(zip(
         results["ids"][0],
         results["documents"][0],
         results["metadatas"][0]
     ))
 
-    # Find a table among the retrieved results
-    table_id = next(
-        (
-            metadata.get("table_id")
-            for metadata in results["metadatas"][0]
-            if metadata.get("content_type") == "table"
-            and metadata.get("table_id")
-        ),
-        None
-    )
+    table_ids = {
+        metadata.get("table_id")
+        for metadata in results["metadatas"][0]
+        if metadata
+        and metadata.get("content_type") == "table"
+        and metadata.get("table_id")
+    }
 
-    # Add all chunks from the matching table
-    if table_id:
+    for table_id in table_ids:
         table_results = collection.get(
             where={"table_id": table_id},
             include=["documents", "metadatas"]
@@ -52,7 +47,6 @@ def retrieve_chunks(question, n_results=5):
             table_results["metadatas"]
         ))
 
-    # Remove duplicates using actual ChromaDB IDs
     unique_chunks = []
     seen_ids = set()
 
@@ -61,10 +55,137 @@ def retrieve_chunks(question, n_results=5):
             seen_ids.add(chunk_id)
             unique_chunks.append((document, metadata))
 
+    #debugg code
+    print("\n".join(document for document, _ in unique_chunks))
+
+    print("\nMetadatas are")
+    for document, metadata in unique_chunks:
+        print(metadata)
+
     return {
-        "documents": [[chunk[0] for chunk in unique_chunks]],
-        "metadatas": [[chunk[1] for chunk in unique_chunks]]
+        "documents": [[document for document, _ in unique_chunks]],
+        "metadatas": [[metadata for _, metadata in unique_chunks]]
     }
+
+
+if __name__ == "__main__":
+    retrieve_chunks(
+        "Recommended Catch-up Immunization Schedule for Children and Adolescents Who Start Late or Who Are More than 1 Month Behind",
+        n_results=20
+    )
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# from sentence_transformers import SentenceTransformer
+# from chromadb_vector_store import collection
+#
+# model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+#
+#
+# def retrieve_chunks(question, n_results=5):
+#     total_chunks = collection.count()
+#
+#     if total_chunks == 0:
+#         print("No chunks found")
+#         return None
+#
+#     query_embedding = model.encode(question).tolist()
+#
+#     results = collection.query(
+#         query_embeddings=[query_embedding],
+#         n_results=min(n_results, total_chunks),
+#         include=["documents", "metadatas"]
+#     )
+#
+#     # DEBUG: show the initial semantic search results
+#     print("\n--- INITIAL SEARCH RESULTS ---")
+#     for chunk_id, metadata, document in zip(
+#         results["ids"][0],
+#         results["metadatas"][0],
+#         results["documents"][0]
+#     ):
+#         print(
+#             "\nID:", chunk_id,
+#             "| Type:", metadata.get("content_type"),
+#             "| Table ID:", metadata.get("table_id"),
+#             "| Page:", metadata.get("page_number"),
+#             "\nContent:", document[:500]
+#         )
+#
+#     # Keep the original search results with their actual IDs
+#     retrieved_chunks = list(zip(
+#         results["ids"][0],
+#         results["documents"][0],
+#         results["metadatas"][0]
+#     ))
+#
+#     # Collect every table ID found in the initial search
+#     table_ids = {
+#         metadata.get("table_id")
+#         for metadata in results["metadatas"][0]
+#         if metadata
+#         and metadata.get("content_type") == "table"
+#         and metadata.get("table_id")
+#     }
+#
+#     # Add all chunks belonging to each matching table
+#     for table_id in table_ids:
+#         table_results = collection.get(
+#             where={"table_id": table_id},
+#             include=["documents", "metadatas"]
+#         )
+#
+#         retrieved_chunks.extend(zip(
+#             table_results["ids"],
+#             table_results["documents"],
+#             table_results["metadatas"]
+#         ))
+#
+#     # Remove duplicate chunks using their ChromaDB IDs
+#     unique_chunks = []
+#     seen_ids = set()
+#
+#     for chunk_id, document, metadata in retrieved_chunks:
+#         if chunk_id not in seen_ids:
+#             seen_ids.add(chunk_id)
+#             unique_chunks.append((document, metadata))
+#
+#     # Debug: show the exact context returned to generation
+#     print("\n--- FINAL CONTEXT SENT TO GENERATION ---")
+#     for i, (document, metadata) in enumerate(unique_chunks, 1):
+#         print(f"\n--- Context {i} | {metadata} ---\n{document}")
+#
+#     return {
+#         "documents": [[document for document, _ in unique_chunks]],
+#         "metadatas": [[metadata for _, metadata in unique_chunks]]
+#     }
+#
+#
+# if __name__ == "__main__":
+#     retrieve_chunks(
+#         "Recommended Catch-up Immunization Schedule for Children and Adolescents Who Start Late or Who Are More than 1 Month Behind",
+#         n_results=20
+#     )
 
 
 
