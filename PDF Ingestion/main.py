@@ -384,7 +384,13 @@ with st.container(key="bottom_composer"):
 # ---------- QUESTION ANSWERING THROUGH FASTAPI ----------
 if submitted and question.strip() and ready:
     user_question = question.strip()
-    st.session_state.chat_history.append({"role": "user", "content": user_question})
+    st.session_state.chat_history.append(
+        {
+            "role": "user",
+            "content": user_question
+        }
+    )
+
     try:
         with st.spinner("Finding information and generating answer..."):
             response = requests.post(
@@ -392,17 +398,24 @@ if submitted and question.strip() and ready:
                 json={
                     "document_id": st.session_state.document_id,
                     "question": user_question,
-                    "n_results": 50
+                    "history": st.session_state.chat_history[:-1],
+                    "n_results": 50,
                 },
-                timeout=REQUEST_TIMEOUT
+                timeout=300,
             )
             response.raise_for_status()
             answer = response.json()["answer"]
 
-        st.session_state.chat_history.append({"role": "assistant", "content": answer})
+        st.session_state.chat_history.append(
+            {
+                "role": "assistant",
+                "content": answer
+            }
+        )
         st.session_state.status = ""
         st.session_state.status_type = "info"
         st.rerun()
+
     except requests.RequestException as exc:
         detail = "Could not connect to FastAPI. Check that the API server is running."
         if getattr(exc, "response", None) is not None:
