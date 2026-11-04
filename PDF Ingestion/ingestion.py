@@ -393,6 +393,16 @@ def extract_pdf(pdf_file):
         page_heights
     )
 
+    # Debug: inspect raw rows for table_0003 before chunking
+    for element in all_elements:
+        if (
+            element.get("content_type") == "table"
+            and element.get("table_id") == "table_0003"
+        ):
+            print(f"\n--- {element['table_id']} | pages: {element.get('source_pages')} ---")
+            for row_index, row in enumerate(element.get("rows", [])):
+                print(row_index, repr(row))
+
     # Join likely paragraph continuations across pages
     joined_elements = []
 
