@@ -29,6 +29,26 @@ def chroma_retrieve(query: str) -> list[Document]:
     """Adapt the existing Chroma retrieval result into LangChain Documents."""
     results = retrieve_chunks(query, n_results=50)
 
+    #debug code
+    print("\nQUESTION:", query)
+    print("\n--- RETRIEVED CHUNKS ---")
+
+    documents = results.get("documents", [[]])[0]
+    metadatas = results.get("metadatas", [[]])[0]
+    ids = results.get("ids", [[]])[0]
+
+    for i, content in enumerate(documents):
+        metadata = metadatas[i] if i < len(metadatas) else {}
+        chunk_id = ids[i] if i < len(ids) else "unknown"
+
+        print(f"\nCHUNK {i + 1}")
+        print("chunk_id:", chunk_id)
+        print("table_id:", metadata.get("table_id"))
+        print("section_id:", metadata.get("section_id"))
+        print("row_start:", metadata.get("row_start"))
+        print("row_end:", metadata.get("row_end"))
+        print("content:\n", content)
+
     documents = results.get("documents", [[]])[0]
     metadatas = results.get("metadatas", [[]])[0]
 
