@@ -99,7 +99,12 @@ async def process_document(file: UploadFile = File(...)):
         if existing_ids:
             collection.delete(ids=existing_ids)
 
+        print("Chunks being stored:", len(chunks))
+        print("Embeddings created:", len(embeddings))
+
         store_embeddings(chunks, embeddings)
+
+        print("ChromaDB record count:", collection.count())
 
         DOCUMENT_CHUNKS[document_id] = chunks
         DOCUMENT_NAMES[document_id] = file.filename
