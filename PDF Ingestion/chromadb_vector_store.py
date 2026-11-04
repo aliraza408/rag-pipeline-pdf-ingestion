@@ -10,6 +10,15 @@ client = chromadb.PersistentClient(
 collection = client.get_or_create_collection(
     name="pdf_huggingface_embeddings_collection"
 )
+#debug
+def clear_collection():
+    """Delete all records from the current collection."""
+    record_ids = collection.get()["ids"]
+
+    if record_ids:
+        collection.delete(ids=record_ids)
+
+    print(f"Cleared collection: {collection.name}")
 
 
 # Store chunks and their embeddings
