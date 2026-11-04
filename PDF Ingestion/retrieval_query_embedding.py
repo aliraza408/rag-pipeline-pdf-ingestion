@@ -1,78 +1,90 @@
+import re
 from sentence_transformers import SentenceTransformer
 from chromadb_vector_store import collection
 
 model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
 
+def words(text):
+    return set(re.findall(r"[a-z0-9]+", str(text).lower()))
+
+
 def retrieve_chunks(question, n_results=5):
     total_chunks = collection.count()
 
     if total_chunks == 0:
-        return {
-            "documents": [[]],
-            "metadatas": [[]]
-        }
+        return {"ids": [[]], "documents": [[]], "metadatas": [[]]}
 
+    # Semantic candidates
     query_embedding = model.encode(question).tolist()
-
-    results = collection.query(
+    semantic = collection.query(
         query_embeddings=[query_embedding],
-        n_results=min(n_results, total_chunks),
+        n_results=min(max(n_results * 10, 50), total_chunks),
         include=["documents", "metadatas"]
     )
 
-    retrieved_chunks = list(zip(
-        results["ids"][0],
-        results["documents"][0],
-        results["metadatas"][0]
-    ))
+    candidates = {}
 
-    table_ids = {
-        metadata.get("table_id")
-        for metadata in results["metadatas"][0]
-        if metadata
-        and metadata.get("content_type") == "table"
-        and metadata.get("table_id")
-    }
+    def add_results(ids, documents, metadatas):
+        for chunk_id, document, metadata in zip(ids, documents, metadatas):
+            candidates[chunk_id] = {
+                "id": chunk_id,
+                "document": document or "",
+                "metadata": metadata or {}
+            }
 
-    for table_id in table_ids:
-        table_results = collection.get(
-            where={"table_id": table_id},
-            include=["documents", "metadatas"]
-        )
+    add_results(
+        semantic["ids"][0],
+        semantic["documents"][0],
+        semantic["metadatas"][0]
+    )
 
-        retrieved_chunks.extend(zip(
-            table_results["ids"],
-            table_results["documents"],
-            table_results["metadatas"]
-        ))
+    # Include all table chunks so a missed semantic match can still be found.
+    all_data = collection.get(
+        where={"content_type": "table"},
+        include=["documents", "metadatas"]
+    )
+    add_results(all_data["ids"], all_data["documents"], all_data["metadatas"])
 
-    unique_chunks = []
-    seen_ids = set()
+    question_words = words(question)
 
-    for chunk_id, document, metadata in retrieved_chunks:
-        if chunk_id not in seen_ids:
-            seen_ids.add(chunk_id)
-            unique_chunks.append((document, metadata))
+    def score(item):
+        content_words = words(item["document"])
+        metadata = item["metadata"]
 
-    #debugg code
-    print("\n".join(document for document, _ in unique_chunks))
+        # Give more weight to matching terms in table content.
+        overlap = len(question_words & content_words)
 
-    print("\nMetadatas are")
-    for document, metadata in unique_chunks:
-        print(metadata)
+        # Prefer table chunks when the question is about a table.
+        table_bonus = 2 if metadata.get("content_type") == "table" else 0
+
+        return overlap + table_bonus
+
+    ranked = sorted(candidates.values(), key=score, reverse=True)
+    selected = ranked[:n_results]
 
     return {
-        "documents": [[document for document, _ in unique_chunks]],
-        "metadatas": [[metadata for _, metadata in unique_chunks]]
+        "ids": [[item["id"] for item in selected]],
+        "documents": [[item["document"] for item in selected]],
+        "metadatas": [[item["metadata"] for item in selected]]
     }
 
 
 if __name__ == "__main__":
-    retrieve_chunks(
-        "Recommended Catch-up Immunization Schedule for Children and Adolescents Who Start Late or Who Are More than 1 Month Behind",
-        n_results=20
+    question = (
+        "What are the minimum intervals for Hepatitis B catch-up "
+        "vaccination for children and adolescents aged 7 through 18 years?"
     )
+
+    results = retrieve_chunks(question, n_results=5)
+
+    for chunk_id, document, metadata in zip(
+        results["ids"][0],
+        results["documents"][0],
+        results["metadatas"][0]
+    ):
+        print(f"\nChunk: {chunk_id} | Metadata: {metadata}")
+        print(document)
 
 
 
