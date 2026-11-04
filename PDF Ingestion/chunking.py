@@ -1,5 +1,3 @@
-
-
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
@@ -9,7 +7,6 @@ text_chunk_overlap = 80
 table_chunk_size = 800
 
 
-# Convert table rows into readable Markdown
 def format_table(rows):
     if not rows:
         return ""
@@ -19,42 +16,31 @@ def format_table(rows):
 
     def format_row(row):
         cells = []
-
         for cell in row:
             cell = str(cell).replace("\r\n", "\n").replace("\r", "\n")
-
-            # Separate multiple values in the same cell with commas
             cell = ", ".join(
                 value.strip() for value in cell.split("\n") if value.strip()
             )
-
-            # Keep Markdown table structure safe
-            cell = cell.replace("|", r"\|")
-            cells.append(cell)
-
+            cells.append(cell.replace("|", r"\|"))
         return "| " + " | ".join(cells) + " |"
 
-    header = format_row(rows[0])
-    separator = "| " + " | ".join(["---"] * column_count) + " |"
-    body = [format_row(row) for row in rows[1:]]
+    return "\n".join([
+        format_row(rows[0]),
+        "| " + " | ".join(["---"] * column_count) + " |",
+        *[format_row(row) for row in rows[1:]]
+    ])
 
-    return "\n".join([header, separator] + body)
 
-
-# Combine consecutive text elements while keeping tables separate
 def combine_text_elements(elements):
-    combined = []
-    text_group = []
+    combined, text_group = [], []
 
     for element in elements:
         if element["content_type"] == "text":
             text_group.append(element)
-
         else:
             if text_group:
                 combined.append(merge_text_group(text_group))
                 text_group = []
-
             combined.append(element)
 
     if text_group:
@@ -63,31 +49,54 @@ def combine_text_elements(elements):
     return combined
 
 
-# Merge a group of consecutive text elements
 def merge_text_group(text_group):
-    first = text_group[0]
-    last = text_group[-1]
+    first, last = text_group[0], text_group[-1]
 
     return {
         "content_type": "text",
         "text": "\n\n".join(
-            element.get("text", "").strip()
-            for element in text_group
-            if element.get("text", "").strip()
+            e.get("text", "").strip()
+            for e in text_group if e.get("text", "").strip()
         ),
         "element_id": first.get("element_id", ""),
         "element_order": first.get("element_order", 0),
         "page_number": first.get("page_number", 0),
-        "last_page": last.get(
-            "last_page", last.get("page_number", 0)
-        )
+        "last_page": last.get("last_page", last.get("page_number", 0))
     }
 
 
-# Create chunks from structured PDF elements
-def create_recursive_character_chunks(elements):
+def row_signature(row):
+    """Normalize a row so repeated table headers can be compared."""
+    return tuple(str(cell).strip().casefold() for cell in row)
 
-    # Combine related text before creating chunks
+
+def is_single_cell_row(row):
+    """True when exactly one cell contains text."""
+    return sum(bool(str(cell).strip()) for cell in row) == 1
+
+
+def find_repeated_header(rows, start=0):
+    """
+    Find the first repeated row sequence that appears later in the table.
+    This supports tables with one or more header rows without naming columns.
+    """
+    for header_start in range(start, len(rows)):
+        if is_single_cell_row(rows[header_start]):
+            continue
+
+        for header_length in range(1, min(4, len(rows) - header_start) + 1):
+            candidate = rows[header_start:header_start + header_length]
+            signature = tuple(row_signature(row) for row in candidate)
+
+            for later_start in range(header_start + header_length, len(rows) - header_length + 1):
+                later = rows[later_start:later_start + header_length]
+                if tuple(row_signature(row) for row in later) == signature:
+                    return header_start, candidate, later_start
+
+    return None, [], None
+
+
+def create_recursive_character_chunks(elements):
     elements = combine_text_elements(elements)
 
     splitter = RecursiveCharacterTextSplitter(
@@ -102,7 +111,6 @@ def create_recursive_character_chunks(elements):
     for element in elements:
         content_type = element["content_type"]
 
-        # Preserve metadata from PDF ingestion
         metadata = {
             "element_id": element.get("element_id", ""),
             "element_order": element.get("element_order", 0),
@@ -113,97 +121,215 @@ def create_recursive_character_chunks(elements):
             "content_type": content_type
         }
 
-        # Text uses recursive character chunking
         if content_type == "text":
             text = element.get("text", "").strip()
-
             if not text:
                 continue
 
-            text_parts = splitter.split_text(text)
-
-            for part_number, text_part in enumerate(text_parts, start=1):
+            for part_number, text_part in enumerate(
+                splitter.split_text(text), start=1
+            ):
                 chunk_number += 1
-
                 chunk_metadata = metadata.copy()
-                chunk_metadata["part_number"] = part_number
-                chunk_metadata["table_id"] = ""
-
+                chunk_metadata.update({
+                    "part_number": part_number,
+                    "table_id": ""
+                })
                 chunks.append({
                     "chunk_id": f"chunk_{chunk_number:05d}",
                     "content": text_part,
                     "metadata": chunk_metadata
                 })
 
-        # Tables use row-based chunking
+
         elif content_type == "table":
+
             rows = element.get("rows", [])
 
             if not rows:
                 continue
 
             table_id = element.get("table_id", "")
+
             column_count = max(len(row) for row in rows)
 
-            # Normalize rows to the same number of columns
             rows = [
+
                 row + [""] * (column_count - len(row))
+
                 for row in rows
+
             ]
 
-            header = rows[0]
-            data_rows = rows[1:]
+            # This table has a two-row column header at rows 1–2.
 
-            current_rows = [header]
-            current_size = len(format_table(current_rows))
-            row_start = 1
+            headers = rows[1:3]
 
-            # Keep the header with every table chunk
-            for row_index, row in enumerate(data_rows, start=1):
-                row_text = format_table([header, row])
-                row_size = len(row_text)
+            section_heading = [rows[0]]
+
+            section_id = 1
+
+            data_rows = []
+
+            for row_index in range(3, len(rows)):
+
+                row = rows[row_index]
+
+                # A one-cell row with text marks the next age-group section.
+
+                if is_single_cell_row(row):
+
+                    heading_text = next(
+
+                        (cell.strip() for cell in row if cell.strip()),
+
+                        ""
+
+                    )
+
+                    if heading_text:
+                        section_heading = [row]
+
+                        section_id += 1
+
+                    continue
+
+                data_rows.append((row_index, row, section_id, section_heading))
+
+            current_rows = headers[:]
+
+            current_start = None
+
+            current_section_id = None
+
+            current_heading = []
+
+            for row_index, row, row_section_id, row_heading in data_rows:
+
+                # Start a fresh chunk when the section changes.
+
+                if current_section_id != row_section_id:
+
+                    if current_rows and len(current_rows) > len(headers):
+                        chunk_number += 1
+
+                        chunk_metadata = metadata.copy()
+
+                        chunk_metadata.update({
+
+                            "table_id": table_id,
+
+                            "section_id": current_section_id,
+
+                            "row_start": current_start,
+
+                            "row_end": previous_row_index
+
+                        })
+
+                        chunks.append({
+
+                            "chunk_id": f"chunk_{chunk_number:05d}",
+
+                            "content": format_table(
+
+                                current_heading + current_rows
+
+                            ),
+
+                            "metadata": chunk_metadata
+
+                        })
+
+                    current_rows = headers[:]
+
+                    current_start = row_index
+
+                    current_section_id = row_section_id
+
+                    current_heading = row_heading
+
+                candidate_rows = current_rows + [row]
 
                 if (
-                    len(current_rows) > 1
-                    and current_size + row_size > table_chunk_size
+
+                        len(current_rows) > len(headers)
+
+                        and len(format_table(candidate_rows)) > table_chunk_size
+
                 ):
                     chunk_number += 1
 
                     chunk_metadata = metadata.copy()
-                    chunk_metadata["table_id"] = table_id
-                    chunk_metadata["row_start"] = row_start
-                    chunk_metadata["row_end"] = row_index - 1
 
-                    chunks.append({
-                        "chunk_id": f"chunk_{chunk_number:05d}",
-                        "content": format_table(current_rows),
-                        "metadata": chunk_metadata
+                    chunk_metadata.update({
+
+                        "table_id": table_id,
+
+                        "section_id": current_section_id,
+
+                        "row_start": current_start,
+
+                        "row_end": previous_row_index
+
                     })
 
-                    current_rows = [header]
-                    current_size = len(format_table(current_rows))
-                    row_start = row_index
+                    chunks.append({
+
+                        "chunk_id": f"chunk_{chunk_number:05d}",
+
+                        "content": format_table(
+
+                            current_heading + current_rows
+
+                        ),
+
+                        "metadata": chunk_metadata
+
+                    })
+
+                    current_rows = headers[:]
+
+                    current_start = row_index
 
                 current_rows.append(row)
-                current_size += row_size
 
-            # Save the remaining rows
-            if len(current_rows) > 1 or not data_rows:
+                previous_row_index = row_index
+
+            # Save the final chunk.
+
+            if len(current_rows) > len(headers):
                 chunk_number += 1
 
                 chunk_metadata = metadata.copy()
-                chunk_metadata["table_id"] = table_id
-                chunk_metadata["row_start"] = row_start
-                chunk_metadata["row_end"] = len(rows) - 1
+
+                chunk_metadata.update({
+
+                    "table_id": table_id,
+
+                    "section_id": current_section_id,
+
+                    "row_start": current_start,
+
+                    "row_end": previous_row_index
+
+                })
 
                 chunks.append({
+
                     "chunk_id": f"chunk_{chunk_number:05d}",
-                    "content": format_table(current_rows),
+
+                    "content": format_table(
+
+                        current_heading + current_rows
+
+                    ),
+
                     "metadata": chunk_metadata
+
                 })
 
     print("Total chunks created:", len(chunks))
-
     return chunks
 
 
