@@ -2,7 +2,11 @@ import html
 import os
 import requests
 import streamlit as st
-
+from chromadb_vector_store import (
+    collection,
+    clear_collection,
+    store_embeddings,
+)
 
 # ---------- CONFIG ----------
 st.set_page_config(
