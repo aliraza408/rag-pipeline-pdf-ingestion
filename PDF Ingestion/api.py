@@ -1,123 +1,363 @@
-import hashlib
 import io
-import os
+import uuid
 from typing import Any
+import traceback
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
-from google import genai
 
 from ingestion import extract_pdf
 from chunking import create_recursive_character_chunks
 from embedding import create_embeddings
-from chromadb_vector_store import collection, store_embeddings
-from retrieval_query_embedding import retrieve_chunks
+from chromadb_vector_store import store_embeddings
 from generation import generate_answer
 from image_processing import extract_images, create_image_chunks
 
-
 app = FastAPI(title="PDF RAG API", version="1.0.0")
 
-# Keep processed chunk details available to the UI during this API process.
-# For a production/multi-user app, replace this in-memory cache with persistent
-# document-level storage keyed by document_id.
 DOCUMENT_CHUNKS: dict[str, list[dict[str, Any]]] = {}
 DOCUMENT_NAMES: dict[str, str] = {}
 
 
 class QuestionRequest(BaseModel):
-    document_id: str
+    document_ids: list[str]
     question: str
     history: list[dict[str, str]] = Field(default_factory=list)
-    n_results: int = 50
+    n_results: int = 5
 
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
+
 @app.post("/process")
-async def process_document(file: UploadFile = File(...)):
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Please upload a PDF file.")
+async def process_documents(files: list[UploadFile] = File(...)):
+    if not files:
+        raise HTTPException(status_code=400, detail="Please upload at least one PDF.")
 
-    pdf_bytes = await file.read()
-    if not pdf_bytes:
-        raise HTTPException(status_code=400, detail="The uploaded PDF is empty.")
+    processed = []
 
-    document_id = hashlib.sha256(pdf_bytes).hexdigest()[:20]
-    pdf_file = io.BytesIO(pdf_bytes)
-    pdf_file.name = file.filename
+    for file in files:
+        if not file.filename or not file.filename.lower().endswith(".pdf"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{file.filename or 'File'} is not a PDF.",
+            )
+
+        pdf_bytes = await file.read()
+        if not pdf_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{file.filename} is empty.",
+            )
+
+        document_id = str(uuid.uuid4())
+        pdf_file = io.BytesIO(pdf_bytes)
+        pdf_file.name = file.filename
+
+        try:
+            elements = extract_pdf(pdf_file)
+            if not elements:
+                raise ValueError("No content could be extracted from the PDF.")
+
+            text_chunks = create_recursive_character_chunks(elements)
+            if not text_chunks:
+                raise ValueError("No chunks could be created from the PDF.")
+
+            pdf_file.seek(0)
+            images = extract_images(pdf_file, document_id)
+            image_chunks = create_image_chunks(images)
+            chunks = text_chunks + image_chunks
+
+            # Add document-level metadata and ensure chunk IDs are unique
+            # across separate uploads.
+            for index, chunk in enumerate(chunks):
+                chunk["chunk_id"] = f"{document_id}_{index}"
+                metadata = chunk.setdefault("metadata", {})
+                metadata["document_id"] = document_id
+                metadata["filename"] = file.filename
+
+            embeddings = create_embeddings(chunks)
+            store_embeddings(chunks, embeddings)
+
+            DOCUMENT_CHUNKS[document_id] = chunks
+            DOCUMENT_NAMES[document_id] = file.filename
+
+            processed.append({
+                "document_id": document_id,
+                "filename": file.filename,
+                "chunk_count": len(chunks),
+                "chunks": chunks,
+            })
+
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Processing {file.filename} failed: {exc}",
+            ) from exc
+
+    return {
+        "documents": processed,
+        "message": "PDFs processed successfully.",
+    }
+
+
+@app.get("/chunks/{document_id}")
+def get_chunks(document_id: str):
+    chunks = DOCUMENT_CHUNKS.get(document_id)
+
+    if chunks is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Chunk data was not found. Process the PDF again or restart the API.",
+        )
+
+    return {
+        "document_id": document_id,
+        "filename": DOCUMENT_NAMES.get(document_id, ""),
+        "chunk_count": len(chunks),
+        "chunks": chunks,
+    }
+
+
+@app.post("/ask")
+def ask_question(request: QuestionRequest):
+    if not request.document_ids:
+        raise HTTPException(status_code=400, detail="Select at least one PDF.")
+
+    missing_ids = [
+        document_id
+        for document_id in request.document_ids
+        if document_id not in DOCUMENT_CHUNKS
+    ]
+    if missing_ids:
+        raise HTTPException(
+            status_code=404,
+            detail="One or more selected PDFs are not available in this API session. Process them again.",
+        )
+
+    question = request.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
     try:
-        elements = extract_pdf(pdf_file)
-
-        # TEMPORARY DEBUG: inspect extracted elements on pages 2 and 3
-        for element in elements:
-            if element.get("page_number") in (2, 3):
-                print(
-                    "\nType:", element.get("content_type"),
-                    "| Table ID:", element.get("table_id"),
-                    "| Page:", element.get("page_number"),
-                    "| Text:", element.get("text", "")[:250],
-                    "| Rows:", str(element.get("rows", ""))[:500]
-                )
-
-        if not elements:
-            raise ValueError("No content could be extracted from the PDF.")
-
-        text_chunks = create_recursive_character_chunks(elements)
-
-        #debug code
-        # TEMPORARY DEBUG: inspect chunks created from Table 2
-        for chunk in text_chunks:
-            metadata = chunk.get("metadata", {})
-            content = str(chunk.get("content", ""))
-
-            if metadata.get("table_id") == "table_0003" or "Hepatitis B" in content:
-                print(
-                    "\nChunk ID:", chunk.get("chunk_id"),
-                    "| Type:", metadata.get("content_type"),
-                    "| Table ID:", metadata.get("table_id"),
-                    "| Page:", metadata.get("page_number"),
-                    "| Content:", content[:1000]
-                )
-
-
-        if not text_chunks:
-            raise ValueError("No chunks could be created from the PDF.")
-
-        pdf_file.seek(0)
-        images = extract_images(pdf_file)
-        image_chunks = create_image_chunks(images)
-        chunks = text_chunks + image_chunks
-
-        embeddings = create_embeddings(chunks)
-
-        # Preserve the current app's single-active-document behavior.
-        existing_ids = collection.get()["ids"]
-        if existing_ids:
-            collection.delete(ids=existing_ids)
-
-        print("Chunks being stored:", len(chunks))
-        print("Embeddings created:", len(embeddings))
-
-        store_embeddings(chunks, embeddings)
-
-        print("ChromaDB record count:", collection.count())
-
-        DOCUMENT_CHUNKS[document_id] = chunks
-        DOCUMENT_NAMES[document_id] = file.filename
-
+        result = generate_answer(
+            question=question,
+            document_ids=request.document_ids,
+            history=request.history,
+            n_results=request.n_results,
+        )
         return {
-            "document_id": document_id,
-            "filename": file.filename,
-            "chunk_count": len(chunks),
-            "chunks": chunks,
-            "message": "PDF processed successfully."
+            "answer": result["answer"],
+            "sources": result["sources"],
         }
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"PDF processing failed: {exc}") from exc
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500,
+            detail=f"Answer generation failed: {exc}",
+        ) from exc
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# import hashlib
+# import io
+# import os
+# from typing import Any
+# from fastapi import FastAPI, File, HTTPException, UploadFile
+# from pydantic import BaseModel, Field
+# from google import genai
+#
+# from ingestion import extract_pdf
+# from chunking import create_recursive_character_chunks
+# from embedding import create_embeddings
+# from chromadb_vector_store import collection, store_embeddings
+# from retrieval_query_embedding import retrieve_chunks
+# from generation import generate_answer
+# from image_processing import extract_images, create_image_chunks
+#
+#
+# app = FastAPI(title="PDF RAG API", version="1.0.0")
+#
+# # Keep processed chunk details available to the UI during this API process.
+# # For a production/multi-user app, replace this in-memory cache with persistent
+# # document-level storage keyed by document_id.
+# DOCUMENT_CHUNKS: dict[str, list[dict[str, Any]]] = {}
+# DOCUMENT_NAMES: dict[str, str] = {}
+#
+#
+# class QuestionRequest(BaseModel):
+#     document_id: str
+#     question: str
+#     history: list[dict[str, str]] = Field(default_factory=list)
+#     n_results: int = 50
+#
+#
+# @app.get("/health")
+# def health():
+#     return {"status": "ok"}
+#
+# @app.post("/process")
+# async def process_document(file: UploadFile = File(...)):
+#     if not file.filename or not file.filename.lower().endswith(".pdf"):
+#         raise HTTPException(status_code=400, detail="Please upload a PDF file.")
+#
+#     pdf_bytes = await file.read()
+#     if not pdf_bytes:
+#         raise HTTPException(status_code=400, detail="The uploaded PDF is empty.")
+#
+#     document_id = hashlib.sha256(pdf_bytes).hexdigest()[:20]
+#     pdf_file = io.BytesIO(pdf_bytes)
+#     pdf_file.name = file.filename
+#
+#     try:
+#         elements = extract_pdf(pdf_file)
+#
+#         # TEMPORARY DEBUG: inspect extracted elements on pages 2 and 3
+#         for element in elements:
+#             if element.get("page_number") in (2, 3):
+#                 print(
+#                     "\nType:", element.get("content_type"),
+#                     "| Table ID:", element.get("table_id"),
+#                     "| Page:", element.get("page_number"),
+#                     "| Text:", element.get("text", "")[:250],
+#                     "| Rows:", str(element.get("rows", ""))[:500]
+#                 )
+#
+#         if not elements:
+#             raise ValueError("No content could be extracted from the PDF.")
+#
+#         text_chunks = create_recursive_character_chunks(elements)
+#
+#         #debug code
+#         # TEMPORARY DEBUG: inspect chunks created from Table 2
+#         for chunk in text_chunks:
+#             metadata = chunk.get("metadata", {})
+#             content = str(chunk.get("content", ""))
+#
+#             if metadata.get("table_id") == "table_0003" or "Hepatitis B" in content:
+#                 print(
+#                     "\nChunk ID:", chunk.get("chunk_id"),
+#                     "| Type:", metadata.get("content_type"),
+#                     "| Table ID:", metadata.get("table_id"),
+#                     "| Page:", metadata.get("page_number"),
+#                     "| Content:", content[:1000]
+#                 )
+#
+#
+#         if not text_chunks:
+#             raise ValueError("No chunks could be created from the PDF.")
+#
+#         pdf_file.seek(0)
+#         images = extract_images(pdf_file)
+#         image_chunks = create_image_chunks(images)
+#         chunks = text_chunks + image_chunks
+#
+#         embeddings = create_embeddings(chunks)
+#
+#         # Preserve the current app's single-active-document behavior.
+#         existing_ids = collection.get()["ids"]
+#         if existing_ids:
+#             collection.delete(ids=existing_ids)
+#
+#         print("Chunks being stored:", len(chunks))
+#         print("Embeddings created:", len(embeddings))
+#
+#         store_embeddings(chunks, embeddings)
+#
+#         print("ChromaDB record count:", collection.count())
+#
+#         DOCUMENT_CHUNKS[document_id] = chunks
+#         DOCUMENT_NAMES[document_id] = file.filename
+#
+#         return {
+#             "document_id": document_id,
+#             "filename": file.filename,
+#             "chunk_count": len(chunks),
+#             "chunks": chunks,
+#             "message": "PDF processed successfully."
+#         }
+#     except Exception as exc:
+#         raise HTTPException(status_code=500, detail=f"PDF processing failed: {exc}") from exc
+#
+#
+#
+# @app.get("/chunks/{document_id}")
+# def get_chunks(document_id: str):
+#     chunks = DOCUMENT_CHUNKS.get(document_id)
+#     if chunks is None:
+#         raise HTTPException(
+#             status_code=404,
+#             detail="Chunk data was not found. Process the PDF again or restart the API."
+#         )
+#     return {
+#         "document_id": document_id,
+#         "filename": DOCUMENT_NAMES.get(document_id, ""),
+#         "chunk_count": len(chunks),
+#         "chunks": chunks
+#     }
+#
+#
+# @app.post("/ask")
+# def ask_question(request: QuestionRequest):
+#     if request.document_id not in DOCUMENT_CHUNKS:
+#         raise HTTPException(
+#             status_code=404,
+#             detail="This document is not available in the API session. Please process it again."
+#         )
+#
+#     question = request.question.strip()
+#     if not question:
+#         raise HTTPException(status_code=400, detail="Question cannot be empty.")
+#
+#     try:
+#         answer = generate_answer(
+#             question=question,
+#             history=request.history,
+#         )
+#         return {"answer": answer}
+#
+#     except Exception as exc:
+#         raise HTTPException(
+#             status_code=500,
+#             detail=f"Answer generation failed: {exc}"
+#         ) from exc
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 # @app.post("/process")
 # async def process_document(file: UploadFile = File(...)):
@@ -167,45 +407,3 @@ async def process_document(file: UploadFile = File(...)):
 #         }
 #     except Exception as exc:
 #         raise HTTPException(status_code=500, detail=f"PDF processing failed: {exc}") from exc
-
-
-@app.get("/chunks/{document_id}")
-def get_chunks(document_id: str):
-    chunks = DOCUMENT_CHUNKS.get(document_id)
-    if chunks is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Chunk data was not found. Process the PDF again or restart the API."
-        )
-    return {
-        "document_id": document_id,
-        "filename": DOCUMENT_NAMES.get(document_id, ""),
-        "chunk_count": len(chunks),
-        "chunks": chunks
-    }
-
-
-@app.post("/ask")
-def ask_question(request: QuestionRequest):
-    if request.document_id not in DOCUMENT_CHUNKS:
-        raise HTTPException(
-            status_code=404,
-            detail="This document is not available in the API session. Please process it again."
-        )
-
-    question = request.question.strip()
-    if not question:
-        raise HTTPException(status_code=400, detail="Question cannot be empty.")
-
-    try:
-        answer = generate_answer(
-            question=question,
-            history=request.history,
-        )
-        return {"answer": answer}
-
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Answer generation failed: {exc}"
-        ) from exc
