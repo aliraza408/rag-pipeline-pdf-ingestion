@@ -1,91 +1,50 @@
 import os
-
 from google import genai
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, AIMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.runnables import RunnableLambda
-from langchain_classic.chains import create_history_aware_retriever, create_retrieval_chain
-
-from langchain_classic.chains.combine_documents import create_stuff_documents_chain
 
 from retrieval_query_embedding import retrieve_chunks
 
-
-# Keep your existing Gemini SDK client for compatibility if needed elsewhere.
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
-
-# LangChain Gemini chat model
 llm = ChatGoogleGenerativeAI(
     model="gemini-3.5-flash-lite",
     google_api_key=os.environ["GEMINI_API_KEY"],
-    temperature=0,
 )
 
 
-def chroma_retrieve(query: str) -> list[Document]:
-    """Adapt the existing Chroma retrieval result into LangChain Documents."""
-    results = retrieve_chunks(query, n_results=50)
+def content_to_text(content):
+    """Convert Gemini response content into plain text."""
+    if isinstance(content, str):
+        return content.strip()
 
-    #debug code
-    print("\nQUESTION:", query)
-    print("\n--- RETRIEVED CHUNKS ---")
+    if isinstance(content, list):
+        text_parts = []
 
-    documents = results.get("documents", [[]])[0]
-    metadatas = results.get("metadatas", [[]])[0]
-    ids = results.get("ids", [[]])[0]
+        for item in content:
+            if isinstance(item, str):
+                text_parts.append(item)
+            elif isinstance(item, dict):
+                text_parts.append(item.get("text", ""))
+            else:
+                text_parts.append(str(item))
 
-    for i, content in enumerate(documents):
-        metadata = metadatas[i] if i < len(metadatas) else {}
-        chunk_id = ids[i] if i < len(ids) else "unknown"
+        return "\n".join(part for part in text_parts if part).strip()
 
-        print(f"\nCHUNK {i + 1}")
-        print("chunk_id:", chunk_id)
-        print("table_id:", metadata.get("table_id"))
-        print("section_id:", metadata.get("section_id"))
-        print("row_start:", metadata.get("row_start"))
-        print("row_end:", metadata.get("row_end"))
-        print("content:\n", content)
+    return str(content).strip()
 
-    documents = results.get("documents", [[]])[0]
-    metadatas = results.get("metadatas", [[]])[0]
-
-    #debugg code
-    print("\n--- CHUNKS SENT TO ANSWER CHAIN ---")
-    for i, text in enumerate(documents):
-        metadata = metadatas[i] if i < len(metadatas) else {}
-        print(f"\nChunk {i + 1} | Metadata: {metadata}\n{text}")
-
-    return [
-        Document(
-            page_content=text,
-            metadata=metadatas[i] if i < len(metadatas) else {},
-        )
-        for i, text in enumerate(documents)
-    ]
-
-
-# Convert the existing retrieval function into a LangChain retriever.
-retriever = RunnableLambda(chroma_retrieve)
 
 contextualize_prompt = ChatPromptTemplate.from_messages([
     (
         "system",
-        "Given the conversation history and the latest question, "
-        "rewrite the latest question as a standalone search query if needed. "
-        "Do not answer it. Preserve its meaning and relevant details."
+        "Rewrite the latest question as a standalone search query using "
+        "the conversation history when needed. Do not answer it. "
+        "Preserve its meaning and relevant details.",
     ),
     MessagesPlaceholder("chat_history"),
     ("human", "{input}"),
 ])
-
-history_aware_retriever = create_history_aware_retriever(
-    llm,
-    retriever,
-    contextualize_prompt,
-)
 
 answer_prompt = ChatPromptTemplate.from_messages([
     (
@@ -101,22 +60,14 @@ introduction. Use clear, simple language. Use bullets or tables when helpful.
 Do not say "Based on the document" or similar phrases.
 
 Retrieved PDF context:
-{context}"""
+{context}""",
     ),
     MessagesPlaceholder("chat_history"),
     ("human", "{input}"),
 ])
 
-question_answer_chain = create_stuff_documents_chain(llm, answer_prompt)
 
-rag_chain = create_retrieval_chain(
-    history_aware_retriever,
-    question_answer_chain,
-)
-
-
-def generate_answer(question, results=None, history=None):
-    """Answer a question using the complete conversation history."""
+def generate_answer(question, document_ids, history=None, n_results=5):
     chat_history = []
 
     for message in history or []:
@@ -128,16 +79,213 @@ def generate_answer(question, results=None, history=None):
         elif role == "assistant":
             chat_history.append(AIMessage(content=content))
 
-    response = rag_chain.invoke({
+    rewritten_response = (contextualize_prompt | llm).invoke({
         "input": question,
         "chat_history": chat_history,
     })
+    rewritten = content_to_text(rewritten_response.content)
 
-    #Debugg code
-    print("\n--- ANSWER CHAIN RESPONSE ---")
-    print(response.get("answer", ""))
+    results = retrieve_chunks(
+        question=question,
+        document_ids=document_ids,
+        n_results=10,
+    )
 
-    return response["answer"].strip()
+    #debug code
+    print("\n--- Retrieved chunks ---")
+    for i, document in enumerate(results.get("documents", [[]])[0], start=1):
+        print(f"\nChunk {i}:\n{document}")
+
+    documents = results.get("documents", [[]])[0]
+    metadatas = results.get("metadatas", [[]])[0]
+
+    context = "\n\n".join(documents)
+
+    answer_response = (answer_prompt | llm).invoke({
+        "input": question,
+        "chat_history": chat_history,
+        "context": context,
+    })
+    answer = content_to_text(answer_response.content)
+
+    # Cite only filenames represented in the retrieved chunks.
+    sources = []
+    seen = set()
+
+    for metadata in metadatas:
+        filename = metadata.get("filename")
+        source_id = metadata.get("document_id")
+        key = (source_id, filename)
+
+        if filename and key not in seen:
+            seen.add(key)
+            sources.append({
+                "filename": filename,
+                "document_id": source_id,
+            })
+
+    return {
+        "answer": answer,
+        "sources": sources,
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# import os
+# from google import genai
+# from langchain_google_genai import ChatGoogleGenerativeAI
+# from langchain_core.documents import Document
+# from langchain_core.messages import HumanMessage, AIMessage
+# from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+# from langchain_core.runnables import RunnableLambda
+# from langchain_classic.chains import create_history_aware_retriever, create_retrieval_chain
+#
+# from langchain_classic.chains.combine_documents import create_stuff_documents_chain
+#
+# from retrieval_query_embedding import retrieve_chunks
+#
+#
+# # Keep your existing Gemini SDK client for compatibility if needed elsewhere.
+# client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+#
+#
+# # LangChain Gemini chat model
+# llm = ChatGoogleGenerativeAI(
+#     model="gemini-3.5-flash-lite",
+#     google_api_key=os.environ["GEMINI_API_KEY"],
+#     temperature=0,
+# )
+#
+#
+# def chroma_retrieve(query: str) -> list[Document]:
+#     """Adapt the existing Chroma retrieval result into LangChain Documents."""
+#     results = retrieve_chunks(query, n_results=50)
+#
+#     #debug code
+#     print("\nQUESTION:", query)
+#     print("\n--- RETRIEVED CHUNKS ---")
+#
+#     documents = results.get("documents", [[]])[0]
+#     metadatas = results.get("metadatas", [[]])[0]
+#     ids = results.get("ids", [[]])[0]
+#
+#     for i, content in enumerate(documents):
+#         metadata = metadatas[i] if i < len(metadatas) else {}
+#         chunk_id = ids[i] if i < len(ids) else "unknown"
+#
+#         print(f"\nCHUNK {i + 1}")
+#         print("chunk_id:", chunk_id)
+#         print("table_id:", metadata.get("table_id"))
+#         print("section_id:", metadata.get("section_id"))
+#         print("row_start:", metadata.get("row_start"))
+#         print("row_end:", metadata.get("row_end"))
+#         print("content:\n", content)
+#
+#     documents = results.get("documents", [[]])[0]
+#     metadatas = results.get("metadatas", [[]])[0]
+#
+#     #debugg code
+#     print("\n--- CHUNKS SENT TO ANSWER CHAIN ---")
+#     for i, text in enumerate(documents):
+#         metadata = metadatas[i] if i < len(metadatas) else {}
+#         print(f"\nChunk {i + 1} | Metadata: {metadata}\n{text}")
+#
+#     return [
+#         Document(
+#             page_content=text,
+#             metadata=metadatas[i] if i < len(metadatas) else {},
+#         )
+#         for i, text in enumerate(documents)
+#     ]
+#
+#
+# # Convert the existing retrieval function into a LangChain retriever.
+# retriever = RunnableLambda(chroma_retrieve)
+#
+# contextualize_prompt = ChatPromptTemplate.from_messages([
+#     (
+#         "system",
+#         "Given the conversation history and the latest question, "
+#         "rewrite the latest question as a standalone search query if needed. "
+#         "Do not answer it. Preserve its meaning and relevant details."
+#     ),
+#     MessagesPlaceholder("chat_history"),
+#     ("human", "{input}"),
+# ])
+#
+# history_aware_retriever = create_history_aware_retriever(
+#     llm,
+#     retriever,
+#     contextualize_prompt,
+# )
+#
+# answer_prompt = ChatPromptTemplate.from_messages([
+#     (
+#         "system",
+#         """You are a PDF question-answering assistant.
+#
+# Use only the retrieved PDF context to answer questions about the PDF.
+# If the context does not contain the answer, clearly say the information
+# was not found in the provided content.
+#
+# Answer naturally and directly. Do not repeat the question or add an
+# introduction. Use clear, simple language. Use bullets or tables when helpful.
+# Do not say "Based on the document" or similar phrases.
+#
+# Retrieved PDF context:
+# {context}"""
+#     ),
+#     MessagesPlaceholder("chat_history"),
+#     ("human", "{input}"),
+# ])
+#
+# question_answer_chain = create_stuff_documents_chain(llm, answer_prompt)
+#
+# rag_chain = create_retrieval_chain(
+#     history_aware_retriever,
+#     question_answer_chain,
+# )
+#
+#
+# def generate_answer(question, results=None, history=None):
+#     """Answer a question using the complete conversation history."""
+#     chat_history = []
+#
+#     for message in history or []:
+#         role = message.get("role")
+#         content = message.get("content", "")
+#
+#         if role == "user":
+#             chat_history.append(HumanMessage(content=content))
+#         elif role == "assistant":
+#             chat_history.append(AIMessage(content=content))
+#
+#     response = rag_chain.invoke({
+#         "input": question,
+#         "chat_history": chat_history,
+#     })
+#
+#     #Debugg code
+#     print("\n--- ANSWER CHAIN RESPONSE ---")
+#     print(response.get("answer", ""))
+#
+#     return response["answer"].strip()
 
 
 
