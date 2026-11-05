@@ -9,82 +9,168 @@ def words(text):
     return set(re.findall(r"[a-z0-9]+", str(text).lower()))
 
 
-def retrieve_chunks(question, n_results=5):
-    total_chunks = collection.count()
+def retrieve_chunks(question, document_ids, n_results=5):
+    if not document_ids:
+        raise ValueError("At least one document_id is required.")
 
+    where_filter = {"document_id": {"$in": document_ids}}
+
+    total_chunks = collection.count()
     if total_chunks == 0:
         return {"ids": [[]], "documents": [[]], "metadatas": [[]]}
 
-    # Semantic candidates
-    query_embedding = model.encode(question).tolist()
-    semantic = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=min(max(n_results * 10, 50), total_chunks),
-        include=["documents", "metadatas"]
+    # Search the whole question and separate question parts.
+    queries = [question]
+    queries.extend(
+        part.strip()
+        for part in question.replace("?", ".").split(".")
+        if part.strip() and part.strip() != question.strip()
     )
+    queries = list(dict.fromkeys(queries))
 
     candidates = {}
 
     def add_results(ids, documents, metadatas):
         for chunk_id, document, metadata in zip(ids, documents, metadatas):
-            candidates[chunk_id] = {
-                "id": chunk_id,
-                "document": document or "",
-                "metadata": metadata or {}
-            }
+            if chunk_id not in candidates:
+                candidates[chunk_id] = {
+                    "id": chunk_id,
+                    "document": document or "",
+                    "metadata": metadata or {},
+                }
 
-    add_results(
-        semantic["ids"][0],
-        semantic["documents"][0],
-        semantic["metadatas"][0]
-    )
+    # Retrieve semantic matches for each query.
+    for query in queries:
+        query_embedding = model.encode(query).tolist()
 
-    # Include all table chunks so a missed semantic match can still be found.
-    all_data = collection.get(
-        where={"content_type": "table"},
-        include=["documents", "metadatas"]
-    )
-    add_results(all_data["ids"], all_data["documents"], all_data["metadatas"])
+        results = collection.query(
+            query_embeddings=[query_embedding],
+            where=where_filter,
+            n_results=min(max(n_results * 3, 15), total_chunks),
+            include=["documents", "metadatas"],
+        )
 
-    question_words = words(question)
+        add_results(
+            results["ids"][0],
+            results["documents"][0],
+            results["metadatas"][0],
+        )
 
-    def score(item):
-        content_words = words(item["document"])
-        metadata = item["metadata"]
-
-        # Give more weight to matching terms in table content.
-        overlap = len(question_words & content_words)
-
-        # Prefer table chunks when the question is about a table.
-        table_bonus = 2 if metadata.get("content_type") == "table" else 0
-
-        return overlap + table_bonus
-
-    ranked = sorted(candidates.values(), key=score, reverse=True)
-    selected = ranked[:n_results]
+    selected = list(candidates.values())[:n_results]
 
     return {
         "ids": [[item["id"] for item in selected]],
         "documents": [[item["document"] for item in selected]],
-        "metadatas": [[item["metadata"] for item in selected]]
+        "metadatas": [[item["metadata"] for item in selected]],
     }
 
 
-if __name__ == "__main__":
-    question = (
-        "What are the minimum intervals for Hepatitis B catch-up "
-        "vaccination for children and adolescents aged 7 through 18 years?"
-    )
 
-    results = retrieve_chunks(question, n_results=5)
 
-    for chunk_id, document, metadata in zip(
-        results["ids"][0],
-        results["documents"][0],
-        results["metadatas"][0]
-    ):
-        print(f"\nChunk: {chunk_id} | Metadata: {metadata}")
-        print(document)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# import re
+# from sentence_transformers import SentenceTransformer
+# from chromadb_vector_store import collection
+#
+# model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+#
+#
+# def words(text):
+#     return set(re.findall(r"[a-z0-9]+", str(text).lower()))
+#
+#
+# def retrieve_chunks(question, n_results=5):
+#     total_chunks = collection.count()
+#
+#     if total_chunks == 0:
+#         return {"ids": [[]], "documents": [[]], "metadatas": [[]]}
+#
+#     # Semantic candidates
+#     query_embedding = model.encode(question).tolist()
+#     semantic = collection.query(
+#         query_embeddings=[query_embedding],
+#         n_results=min(max(n_results * 10, 50), total_chunks),
+#         include=["documents", "metadatas"]
+#     )
+#
+#     candidates = {}
+#
+#     def add_results(ids, documents, metadatas):
+#         for chunk_id, document, metadata in zip(ids, documents, metadatas):
+#             candidates[chunk_id] = {
+#                 "id": chunk_id,
+#                 "document": document or "",
+#                 "metadata": metadata or {}
+#             }
+#
+#     add_results(
+#         semantic["ids"][0],
+#         semantic["documents"][0],
+#         semantic["metadatas"][0]
+#     )
+#
+#     # Include all table chunks so a missed semantic match can still be found.
+#     all_data = collection.get(
+#         where={"content_type": "table"},
+#         include=["documents", "metadatas"]
+#     )
+#     add_results(all_data["ids"], all_data["documents"], all_data["metadatas"])
+#
+#     question_words = words(question)
+#
+#     def score(item):
+#         content_words = words(item["document"])
+#         metadata = item["metadata"]
+#
+#         # Give more weight to matching terms in table content.
+#         overlap = len(question_words & content_words)
+#
+#         # Prefer table chunks when the question is about a table.
+#         table_bonus = 2 if metadata.get("content_type") == "table" else 0
+#
+#         return overlap + table_bonus
+#
+#     ranked = sorted(candidates.values(), key=score, reverse=True)
+#     selected = ranked[:n_results]
+#
+#     return {
+#         "ids": [[item["id"] for item in selected]],
+#         "documents": [[item["document"] for item in selected]],
+#         "metadatas": [[item["metadata"] for item in selected]]
+#     }
+#
+#
+# if __name__ == "__main__":
+#     question = (
+#         "What are the minimum intervals for Hepatitis B catch-up "
+#         "vaccination for children and adolescents aged 7 through 18 years?"
+#     )
+#
+#     results = retrieve_chunks(question, n_results=5)
+#
+#     for chunk_id, document, metadata in zip(
+#         results["ids"][0],
+#         results["documents"][0],
+#         results["metadatas"][0]
+#     ):
+#         print(f"\nChunk: {chunk_id} | Metadata: {metadata}")
+#         print(document)
 
 
 
