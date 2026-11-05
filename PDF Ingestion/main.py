@@ -1,18 +1,15 @@
 import html
 import os
+
 import requests
 import streamlit as st
-from chromadb_vector_store import (
-    collection,
-    clear_collection,
-    store_embeddings,
-)
+
 
 # ---------- CONFIG ----------
 st.set_page_config(
     page_title="PDF Question Answering",
     page_icon="📄",
-    layout="wide"
+    layout="wide",
 )
 
 API_BASE_URL = os.getenv("RAG_API_URL", "http://127.0.0.1:8000").rstrip("/")
@@ -21,140 +18,185 @@ REQUEST_TIMEOUT = (10, 600)
 
 # ---------- SESSION STATE ----------
 defaults = {
-    "indexed_pdf": None,
-    "pdf_bytes": None,
-    "pdf_name": None,
-    "pdf_size": None,
-    "document_id": None,
+    "processed_documents": [],
     "chunks": [],
     "chat_history": [],
     "status": "",
     "status_type": "info",
 }
+
 for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
 
-
-def is_current_pdf_processed():
-    return (
-        st.session_state.document_id is not None
-        and st.session_state.indexed_pdf == (
-            st.session_state.pdf_name,
-            st.session_state.pdf_size
-        )
-    )
-
-
-ready = is_current_pdf_processed()
+has_processed_documents = bool(st.session_state.processed_documents)
 
 
 # ---------- STYLING ----------
-st.markdown("""
-<style>
-.block-container {
-    padding-top: 2rem;
-    padding-bottom: 175px;
-}
-.app-title {
-    font-size: 2.25rem;
-    font-weight: 650;
-    line-height: 1.25;
-    margin: 0 0 .35rem 0;
-}
-.app-subtitle {
-    color: #9298a3;
-    margin-bottom: 1rem;
-}
-.st-key-bottom_composer {
-    position: fixed;
-    bottom: 16px;
-    left: 50%;
-    transform: translateX(-50%);
-    box-sizing: border-box;
-    z-index: 999;
-    background: #212121;
-    border: 1px solid #414141;
-    border-radius: 20px;
-    padding: 12px 14px;
-}
-.st-key-bottom_composer [data-testid="stHorizontalBlock"] {
-    align-items: center;
-    gap: 8px;
-}
-.st-key-bottom_composer [data-testid="stFileUploader"] { padding: 0; }
-.st-key-bottom_composer [data-testid="stFileUploaderDropzone"] {
-    min-height: 38px; padding: 0; border: none; background: transparent;
-}
-.st-key-bottom_composer [data-testid="stFileUploaderDropzoneInstructions"] {
-    display: none;
-}
-.st-key-bottom_composer [data-testid="stFileUploaderFile"] { display: none; }
-.st-key-bottom_composer button { white-space: nowrap; }
-.st-key-bottom_composer button[kind="primary"] {
-    min-height: 40px; border-radius: 12px;
-}
-.st-key-bottom_composer [data-testid="stTextInputRootElement"] {
-    background: #27272f; border: 1px solid #383840;
-    border-radius: 12px 0 0 12px; min-height: 48px;
-}
-.st-key-bottom_composer [data-testid="stTextInputRootElement"] input {
-    background: transparent; color: #fff; border: none;
-    box-shadow: none; min-height: 46px; padding-left: 14px;
-}
-.st-key-bottom_composer [data-testid="stFormSubmitButton"] button {
-    min-height: 48px; min-width: 48px; padding: 0;
-    border-radius: 0 12px 12px 0; font-size: 22px;
-}
-.st-key-bottom_composer [data-testid="stFormSubmitButton"] button:not(:disabled) {
-    background: #16a34a; color: white; border-color: #16a34a;
-}
-.st-key-bottom_composer [data-testid="stFormSubmitButton"] button:disabled {
-    background: #414141; color: #999; border-color: #414141;
-}
-.st-key-bottom_composer [data-testid="stForm"] {
-    border: none; padding: 0;
-}
-.panel {
-    border: 1px solid rgba(128,128,128,.28);
-    border-radius: 14px;
-    padding: 16px;
-}
-.panel-subtitle { color: #9ca3af; font-size: .85rem; }
-.chunk-content {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    font-size: .88rem;
-}
-@media (max-width: 900px) {
-    .app-title { font-size: 1.8rem; }
-}
-</style>
-""", unsafe_allow_html=True)
+st.markdown(
+    """
+    <style>
+    .block-container {
+        padding-top: 2rem;
+        padding-bottom: 175px;
+    }
 
-# State-dependent width: centered/narrow at first; wider only after processing.
-if ready:
-    st.markdown("""
-    <style>
-    .block-container { max-width: 1600px; margin: 0 auto; }
-    .st-key-bottom_composer { width: min(1450px, 96vw); }
+    .app-title {
+        font-size: 2.25rem;
+        font-weight: 650;
+        line-height: 1.25;
+        margin: 0 0 .35rem 0;
+    }
+
+    .app-subtitle {
+        color: #9298a3;
+        margin-bottom: 1rem;
+    }
+
+    .st-key-bottom_composer {
+        position: fixed;
+        bottom: 16px;
+        left: 50%;
+        transform: translateX(-50%);
+        box-sizing: border-box;
+        z-index: 999;
+        background: #212121;
+        border: 1px solid #414141;
+        border-radius: 20px;
+        padding: 12px 14px;
+    }
+
+    .st-key-bottom_composer [data-testid="stHorizontalBlock"] {
+        align-items: center;
+        gap: 8px;
+    }
+
+    .st-key-bottom_composer [data-testid="stFileUploader"] {
+        padding: 0;
+    }
+
+    .st-key-bottom_composer [data-testid="stFileUploaderDropzone"] {
+        min-height: 38px;
+        padding: 0;
+        border: none;
+        background: transparent;
+    }
+
+    .st-key-bottom_composer [data-testid="stFileUploaderDropzoneInstructions"] {
+        display: none;
+    }
+
+    .st-key-bottom_composer [data-testid="stFileUploaderFile"] {
+        display: none;
+    }
+
+    .st-key-bottom_composer button {
+        white-space: nowrap;
+    }
+
+    .st-key-bottom_composer button[kind="primary"] {
+        min-height: 40px;
+        border-radius: 12px;
+    }
+
+    .st-key-bottom_composer [data-testid="stTextInputRootElement"] {
+        background: #27272f;
+        border: 1px solid #383840;
+        border-radius: 12px 0 0 12px;
+        min-height: 48px;
+    }
+
+    .st-key-bottom_composer [data-testid="stTextInputRootElement"] input {
+        background: transparent;
+        color: #fff;
+        border: none;
+        box-shadow: none;
+        min-height: 46px;
+        padding-left: 14px;
+    }
+
+    .st-key-bottom_composer [data-testid="stFormSubmitButton"] button {
+        min-height: 48px;
+        min-width: 48px;
+        padding: 0;
+        border-radius: 0 12px 12px 0;
+        font-size: 22px;
+    }
+
+    .st-key-bottom_composer [data-testid="stFormSubmitButton"] button:not(:disabled) {
+        background: #16a34a;
+        color: white;
+        border-color: #16a34a;
+    }
+
+    .st-key-bottom_composer [data-testid="stFormSubmitButton"] button:disabled {
+        background: #414141;
+        color: #999;
+        border-color: #414141;
+    }
+
+    .st-key-bottom_composer [data-testid="stForm"] {
+        border: none;
+        padding: 0;
+    }
+
+    .panel-subtitle {
+        color: #9ca3af;
+        font-size: .85rem;
+    }
+
+    @media (max-width: 900px) {
+        .app-title {
+            font-size: 1.8rem;
+        }
+    }
     </style>
-    """, unsafe_allow_html=True)
+    """,
+    unsafe_allow_html=True,
+)
+
+if has_processed_documents:
+    st.markdown(
+        """
+        <style>
+        .block-container {
+            max-width: 1600px;
+            margin: 0 auto;
+        }
+        .st-key-bottom_composer {
+            width: min(1450px, 96vw);
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 else:
-    st.markdown("""
-    <style>
-    .block-container { max-width: 760px; margin: 0 auto; }
-    .st-key-bottom_composer { width: min(760px, 94vw); }
-    </style>
-    """, unsafe_allow_html=True)
+    st.markdown(
+        """
+        <style>
+        .block-container {
+            max-width: 760px;
+            margin: 0 auto;
+        }
+        .st-key-bottom_composer {
+            width: min(760px, 94vw);
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 # ---------- HEADER ----------
-st.markdown('<div class="app-title">PDF Question Answering</div>', unsafe_allow_html=True)
-if not ready and not st.session_state.chat_history:
+st.markdown(
+    '<div class="app-title">PDF Question Answering</div>',
+    unsafe_allow_html=True,
+)
+
+if not has_processed_documents and not st.session_state.chat_history:
     st.markdown(
-        '<div class="app-subtitle">Upload a PDF and ask questions about its content.</div>',
-        unsafe_allow_html=True
+        '<div class="app-subtitle">Upload PDFs and ask questions about their content.</div>',
+        unsafe_allow_html=True,
     )
 
 
@@ -163,7 +205,7 @@ def render_chat_history():
     if not st.session_state.chat_history:
         st.markdown(
             '<div class="panel-subtitle">Your conversation will appear here after you ask a question.</div>',
-            unsafe_allow_html=True
+            unsafe_allow_html=True,
         )
         return
 
@@ -171,13 +213,22 @@ def render_chat_history():
         if message["role"] == "user":
             _, user_col = st.columns([1, 3])
             with user_col:
-                safe = html.escape(message["content"])
+                safe_message = html.escape(message["content"])
                 st.markdown(
-                    f"<div style='text-align:right;margin:8px 0 14px;'>"
-                    f"<span style='display:inline-block;background:#2f65a7;color:white;"
-                    f"padding:10px 16px;border-radius:18px;max-width:100%;"
-                    f"overflow-wrap:anywhere;'>{safe}</span></div>",
-                    unsafe_allow_html=True
+                    f"""
+                    <div style="text-align:right;margin:8px 0 14px;">
+                        <span style="
+                            display:inline-block;
+                            background:#2f65a7;
+                            color:white;
+                            padding:10px 16px;
+                            border-radius:18px;
+                            max-width:100%;
+                            overflow-wrap:anywhere;
+                        ">{safe_message}</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
                 )
         else:
             answer_col, _ = st.columns([3, 1])
@@ -187,19 +238,32 @@ def render_chat_history():
 
 def render_chunk_inspector():
     chunks = st.session_state.chunks
+
     st.subheader("Chunk Inspector")
     st.markdown(
-        '<div class="panel-subtitle">Inspect the extracted content and metadata stored for each chunk.</div>',
-        unsafe_allow_html=True
+        '<div class="panel-subtitle">Inspect extracted content and metadata stored for each chunk.</div>',
+        unsafe_allow_html=True,
     )
 
     if not chunks:
-        st.info("No chunks are available. Process a PDF first.")
+        st.info(
+            "The API did not return chunk data. Update /process to return chunks "
+            "or add an endpoint to fetch them."
+        )
         return
 
-    text_count = sum(c.get("metadata", {}).get("content_type") == "text" for c in chunks)
-    table_count = sum(c.get("metadata", {}).get("content_type") == "table" for c in chunks)
-    image_count = sum(c.get("metadata", {}).get("content_type") == "image" for c in chunks)
+    text_count = sum(
+        chunk.get("metadata", {}).get("content_type") == "text"
+        for chunk in chunks
+    )
+    table_count = sum(
+        chunk.get("metadata", {}).get("content_type") == "table"
+        for chunk in chunks
+    )
+    image_count = sum(
+        chunk.get("metadata", {}).get("content_type") == "image"
+        for chunk in chunks
+    )
 
     metrics = st.columns(3)
     metrics[0].metric("Total chunks", len(chunks))
@@ -207,39 +271,56 @@ def render_chunk_inspector():
     metrics[2].metric("Images", image_count)
 
     filter_col, type_col = st.columns([1.6, 1])
+
     with filter_col:
         query = st.text_input(
             "Search chunks",
             placeholder="Search chunk content or metadata",
-            key="chunk_search"
+            key="chunk_search",
         ).strip().lower()
+
     with type_col:
         selected_type = st.selectbox(
-            "Content type", ["All", "text", "table", "image"], key="chunk_type"
+            "Content type",
+            ["All", "text", "table", "image"],
+            key="chunk_type",
         )
 
-    filtered = []
+    filtered_chunks = []
+
     for chunk in chunks:
         metadata = chunk.get("metadata", {})
         content = str(chunk.get("content", ""))
         searchable = (
-            str(chunk.get("chunk_id", "")) + " " + content + " " + str(metadata)
+            str(chunk.get("chunk_id", ""))
+            + " "
+            + content
+            + " "
+            + str(metadata)
         ).lower()
+
         if query and query not in searchable:
             continue
-        if selected_type != "All" and metadata.get("content_type") != selected_type:
+
+        if (
+            selected_type != "All"
+            and metadata.get("content_type") != selected_type
+        ):
             continue
-        filtered.append(chunk)
 
-    st.caption(f"Showing {len(filtered)} of {len(chunks)} chunks")
+        filtered_chunks.append(chunk)
 
-    # Limit visual clutter: individual chunk cards expand on demand.
-    for chunk in filtered:
+    st.caption(f"Showing {len(filtered_chunks)} of {len(chunks)} chunks")
+
+    for chunk in filtered_chunks:
         metadata = chunk.get("metadata", {})
         chunk_id = chunk.get("chunk_id", "unknown")
-        kind = metadata.get("content_type", "unknown")
-        page = metadata.get("page_number", "N/A")
-        with st.expander(f"{chunk_id}  ·  {kind.title()}  ·  Page {page}"):
+        content_type = metadata.get("content_type", "unknown")
+        page_number = metadata.get("page_number", "N/A")
+
+        with st.expander(
+            f"{chunk_id}  ·  {content_type.title()}  ·  Page {page_number}"
+        ):
             st.markdown("**Chunk content**")
             st.text(chunk.get("content", ""))
             st.markdown("**Metadata**")
@@ -247,17 +328,23 @@ def render_chunk_inspector():
 
 
 # ---------- MAIN CONTENT ----------
-if ready:
+if has_processed_documents:
     chat_col, chunks_col = st.columns([0.95, 1.25], gap="large")
 
     with chat_col:
         with st.container(border=True):
             st.subheader("Chatbot")
-            st.markdown(
-                f'<div class="panel-subtitle">Document: {html.escape(st.session_state.pdf_name or "")}</div>',
-                unsafe_allow_html=True
+
+            document_names = ", ".join(
+                doc.get("filename", "Unnamed PDF")
+                for doc in st.session_state.processed_documents
             )
-            # Scrollable history keeps the two-column layout compact and usable.
+
+            st.markdown(
+                f'<div class="panel-subtitle">Documents: {html.escape(document_names)}</div>',
+                unsafe_allow_html=True,
+            )
+
             with st.container(height=510, border=False):
                 render_chat_history()
 
@@ -265,134 +352,124 @@ if ready:
         with st.container(border=True):
             render_chunk_inspector()
 else:
-    # Initial view intentionally stays narrow and close to the original UI.
     render_chat_history()
 
 
 # ---------- BOTTOM COMPOSER ----------
 with st.container(key="bottom_composer"):
     upload_col, details_col, process_col = st.columns(
-        [1.2, 4.0, 1.7], vertical_alignment="center", gap="small"
+        [1.2, 4.0, 1.7],
+        vertical_alignment="center",
+        gap="small",
     )
 
     with upload_col:
-        new_file = st.file_uploader(
-            "Upload PDF", type=["pdf"], key="pdf_uploader",
-            label_visibility="collapsed", disabled=ready
+        uploaded_files = st.file_uploader(
+            "Upload PDF files",
+            type=["pdf"],
+            accept_multiple_files=True,
+            key="pdf_uploader",
+            label_visibility="collapsed",
         )
-
-    if new_file is not None:
-        identity = (new_file.name, new_file.size)
-        old_identity = (st.session_state.pdf_name, st.session_state.pdf_size)
-        if identity != old_identity:
-            st.session_state.pdf_bytes = new_file.getvalue()
-            st.session_state.pdf_name = new_file.name
-            st.session_state.pdf_size = new_file.size
-            st.session_state.indexed_pdf = None
-            st.session_state.document_id = None
-            st.session_state.chunks = []
-            st.session_state.chat_history = []
-            st.session_state.status = ""
-            st.session_state.status_type = "info"
-            st.rerun()
-
-    ready = is_current_pdf_processed()
-    has_file = st.session_state.pdf_bytes is not None
 
     with details_col:
-        status_slot = st.empty()
-        if has_file:
-            st.markdown(
-                f"<div style='color:#f3f4f6;font-size:13px;overflow-wrap:anywhere;'>"
-                f"📄 {html.escape(st.session_state.pdf_name or '')}</div>"
-                f"<div style='color:#9ca3af;font-size:11px;'>"
-                f"{st.session_state.pdf_size / 1024:.1f} KB</div>",
-                unsafe_allow_html=True
+        if uploaded_files:
+            st.caption(
+                "Selected: " + ", ".join(file.name for file in uploaded_files)
             )
-            if ready:
-                status_slot.success("Processed successfully")
-            elif st.session_state.status_type == "error":
-                status_slot.error(st.session_state.status)
         else:
-            st.caption("No PDF selected")
+            st.caption("No PDFs selected")
 
     with process_col:
-        process_clicked = False
-        if has_file and not ready:
-            process_clicked = st.button(
-                "Process PDF", key="process_pdf_button",
-                type="primary", use_container_width=True
-            )
+        process_clicked = bool(uploaded_files) and st.button(
+            "Process PDFs",
+            key="process_pdf_button",
+            type="primary",
+            use_container_width=True,
+        )
 
-    if process_clicked:
-        try:
-            with st.spinner("Processing PDF through FastAPI..."):
-                response = requests.post(
-                    f"{API_BASE_URL}/process",
-                    files={
-                        "file": (
-                            st.session_state.pdf_name,
-                            st.session_state.pdf_bytes,
-                            "application/pdf"
-                        )
-                    },
-                    timeout=REQUEST_TIMEOUT
-                )
-                response.raise_for_status()
-                payload = response.json()
-
-            st.session_state.document_id = payload["document_id"]
-            st.session_state.chunks = payload["chunks"]
-            st.session_state.indexed_pdf = (
-                st.session_state.pdf_name,
-                st.session_state.pdf_size
-            )
-            st.session_state.status = ""
-            st.session_state.status_type = "success"
-            st.rerun()
-        except requests.RequestException as exc:
-            detail = "Could not connect to FastAPI. Start the API with: uvicorn api:app --reload"
-            if getattr(exc, "response", None) is not None:
-                try:
-                    detail = exc.response.json().get("detail", detail)
-                except ValueError:
-                    detail = exc.response.text or detail
-            st.session_state.status = detail
-            st.session_state.status_type = "error"
-            st.rerun()
-        except Exception as exc:
-            st.session_state.status = str(exc)
-            st.session_state.status_type = "error"
-            st.rerun()
-
+    # This form is outside the processing conditional, so it appears on reruns.
     with st.form("question_form", clear_on_submit=True, border=False):
         question_col, arrow_col = st.columns(
-            [12, 0.8], vertical_alignment="center", gap="small"
+            [12, 0.8],
+            vertical_alignment="center",
+            gap="small",
         )
+
         with question_col:
             question = st.text_input(
                 "Question",
                 placeholder=(
-                    "Ask a question about your PDF..."
-                    if ready else "Upload and process a PDF first..."
+                    "Ask a question about your PDFs..."
+                    if has_processed_documents
+                    else "Upload and process PDFs first..."
                 ),
                 label_visibility="collapsed",
-                disabled=not ready
+                disabled=not has_processed_documents,
             )
+
         with arrow_col:
             submitted = st.form_submit_button(
-                "↑", type="primary", disabled=not ready, help="Generate answer"
+                "↑",
+                type="primary",
+                disabled=not has_processed_documents,
+                help="Generate answer",
             )
 
 
-# ---------- QUESTION ANSWERING THROUGH FASTAPI ----------
-if submitted and question.strip() and ready:
+# ---------- PROCESS PDFs ----------
+if process_clicked:
+    try:
+        files_payload = [
+            ("files", (file.name, file.getvalue(), "application/pdf"))
+            for file in uploaded_files
+        ]
+
+        with st.spinner("Processing PDFs is in progress..."):
+            response = requests.post(
+                f"{API_BASE_URL}/process",
+                files=files_payload,
+                timeout=REQUEST_TIMEOUT,
+            )
+            response.raise_for_status()
+            payload = response.json()
+
+        documents = payload.get("documents", [])
+        if not documents:
+            raise ValueError("The API did not return any processed documents.")
+
+        st.session_state.processed_documents = documents
+        st.session_state.chunks = [
+            chunk
+            for document in documents
+            for chunk in document.get("chunks", [])
+        ]
+
+        st.session_state.chat_history = []
+        st.session_state.status = ""
+        st.session_state.status_type = "success"
+        st.rerun()
+
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        detail = "Could not process the PDFs. Check the FastAPI server and response."
+
+        if isinstance(exc, requests.RequestException) and exc.response is not None:
+            try:
+                detail = exc.response.json().get("detail", detail)
+            except ValueError:
+                detail = exc.response.text or detail
+
+        st.session_state.status = detail
+        st.session_state.status_type = "error"
+        st.error(detail)
+
+
+# ---------- QUESTION ANSWERING ----------
+if submitted and question.strip() and has_processed_documents:
     user_question = question.strip()
+
     st.session_state.chat_history.append(
-        {
-            "role": "user",
-            "content": user_question
-        }
+        {"role": "user", "content": user_question}
     )
 
     try:
@@ -400,36 +477,53 @@ if submitted and question.strip() and ready:
             response = requests.post(
                 f"{API_BASE_URL}/ask",
                 json={
-                    "document_id": st.session_state.document_id,
+                    "document_ids": [
+                        doc["document_id"]
+                        for doc in st.session_state.processed_documents
+                    ],
                     "question": user_question,
                     "history": st.session_state.chat_history[:-1],
-                    "n_results": 50,
+                    "n_results": 20,
                 },
                 timeout=300,
             )
             response.raise_for_status()
-            answer = response.json()["answer"]
+            result = response.json()
 
-        st.session_state.chat_history.append(
+        answer = result["answer"]
+        sources = result.get("sources", [])
+
+        source_names = sorted(
             {
-                "role": "assistant",
-                "content": answer
+                source["filename"]
+                for source in sources
+                if source.get("filename")
             }
         )
+
+        if source_names:
+            answer += "\n\n**Sources:** " + ", ".join(source_names)
+
+        st.session_state.chat_history.append(
+            {"role": "assistant", "content": answer}
+        )
+
         st.session_state.status = ""
         st.session_state.status_type = "info"
         st.rerun()
 
     except requests.RequestException as exc:
         detail = "Could not connect to FastAPI. Check that the API server is running."
-        if getattr(exc, "response", None) is not None:
+
+        if exc.response is not None:
             try:
                 detail = exc.response.json().get("detail", detail)
             except ValueError:
                 detail = exc.response.text or detail
+
         st.session_state.status = detail
         st.session_state.status_type = "error"
-        st.rerun()
+        st.error(detail)
 
 
 
