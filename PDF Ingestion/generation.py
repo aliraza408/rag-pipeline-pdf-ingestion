@@ -1,133 +1,777 @@
-import os
-from google import genai
+import json
+import re
+
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.messages import HumanMessage, AIMessage
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from sentence_transformers import SentenceTransformer
 
-from retrieval_query_embedding import retrieve_chunks
+from chromadb_vector_store import collection
 
-client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+# gemini-3.8-flash
+# gemini-3.6-flash
+# gemini-3.5-flash-lite
+# gemini-3.1-flash-lite
 
-llm = ChatGoogleGenerativeAI(
-    model="gemini-3.5-flash-lite",
-    google_api_key=os.environ["GEMINI_API_KEY"],
-)
-
-
-def content_to_text(content):
-    """Convert Gemini response content into plain text."""
-    if isinstance(content, str):
-        return content.strip()
-
-    if isinstance(content, list):
-        text_parts = []
-
-        for item in content:
-            if isinstance(item, str):
-                text_parts.append(item)
-            elif isinstance(item, dict):
-                text_parts.append(item.get("text", ""))
-            else:
-                text_parts.append(str(item))
-
-        return "\n".join(part for part in text_parts if part).strip()
-
-    return str(content).strip()
+llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
+embedding_model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
 
-contextualize_prompt = ChatPromptTemplate.from_messages([
-    (
-        "system",
-        "Rewrite the latest question as a standalone search query using "
-        "the conversation history when needed. Do not answer it. "
-        "Preserve its meaning and relevant details.",
-    ),
-    MessagesPlaceholder("chat_history"),
-    ("human", "{input}"),
-])
+def get_source_list(metadatas):
+    """Return unique source filenames only."""
+    sources = []
 
-answer_prompt = ChatPromptTemplate.from_messages([
-    (
-        "system",
-        """You are a PDF question-answering assistant.
+    for metadata in metadatas:
+        filename = metadata.get("filename") or metadata.get("source")
+        if filename:
+            filename = str(filename).replace("\\", "/").split("/")[-1]
+            if filename not in sources:
+                sources.append(filename)
 
-Use only the retrieved PDF context to answer questions about the PDF.
-If the context does not contain the answer, clearly say the information
-was not found in the provided content.
-
-Answer naturally and directly. Do not repeat the question or add an
-introduction. Use clear, simple language. Use bullets or tables when helpful.
-Do not say "Based on the document" or similar phrases.
-
-Retrieved PDF context:
-{context}""",
-    ),
-    MessagesPlaceholder("chat_history"),
-    ("human", "{input}"),
-])
+    return sources
 
 
 def generate_answer(question, document_ids, history=None, n_results=5):
-    chat_history = []
+    if not document_ids:
+        return {
+            "answer": "Please select at least one PDF.",
+            "sources": []
+        }
 
-    for message in history or []:
-        role = message.get("role")
-        content = message.get("content", "")
+    # Embed the question using the same model used for PDF chunks.
+    query_embedding = embedding_model.encode(question).tolist()
 
-        if role == "user":
-            chat_history.append(HumanMessage(content=content))
-        elif role == "assistant":
-            chat_history.append(AIMessage(content=content))
-
-    rewritten_response = (contextualize_prompt | llm).invoke({
-        "input": question,
-        "chat_history": chat_history,
-    })
-    rewritten = content_to_text(rewritten_response.content)
-
-    results = retrieve_chunks(
-        question=question,
-        document_ids=document_ids,
-        n_results=10,
+    # Retrieve relevant chunks from selected documents only.
+    results = collection.query(
+        query_embeddings=[query_embedding],
+        n_results=n_results,
+        where={"document_id": {"$in": document_ids}},
+        include=["documents", "metadatas"],
     )
-
-    #debug code
-    print("\n--- Retrieved chunks ---")
-    for i, document in enumerate(results.get("documents", [[]])[0], start=1):
-        print(f"\nChunk {i}:\n{document}")
 
     documents = results.get("documents", [[]])[0]
     metadatas = results.get("metadatas", [[]])[0]
+    chunk_ids = results.get("ids", [[]])[0]
 
-    context = "\n\n".join(documents)
+    if not documents:
+        return {
+            "answer": "I couldn't find relevant information in the selected PDFs.",
+            "sources": []
+        }
 
-    answer_response = (answer_prompt | llm).invoke({
-        "input": question,
-        "chat_history": chat_history,
-        "context": context,
-    })
-    answer = content_to_text(answer_response.content)
+    # Assign temporary IDs for the model to identify supporting evidence.
+    chunks = []
 
-    # Cite only filenames represented in the retrieved chunks.
+    for index, (chunk_id, document, metadata) in enumerate(
+        zip(chunk_ids, documents, metadatas), start=1
+    ):
+        chunks.append({
+            "evidence_id": f"C{index}",
+            "chunk_id": chunk_id,
+            "text": document,
+            "metadata": metadata or {}
+        })
+
+    context = "\n\n".join(
+        f"[{chunk['evidence_id']}]\n{chunk['text']}"
+        for chunk in chunks
+    )
+
+    history_text = ""
+    if history:
+        history_text = "\n".join(
+            f"{item.get('role', 'user')}: {item.get('content', '')}"
+            for item in history
+        )
+
+    prompt = f"""
+Answer ONLY the latest question using the supplied PDF excerpts.
+
+Use conversation history only to understand follow-up references.
+Do not answer previous questions again.
+
+Return valid JSON with exactly these keys:
+- "answer": a clear, well-formatted answer to the latest question.
+- "evidence_ids": a list of excerpt IDs that directly support the answer.
+
+Use only the excerpt IDs provided. Do not invent IDs.
+If the excerpts do not contain enough information, explain that
+and return an empty evidence_ids list.
+
+Conversation history:
+{history_text or "No previous conversation."}
+
+Latest question:
+{question}
+
+PDF excerpts:
+{context}
+"""
+
+    response = llm.invoke(prompt).content
+
+    # Handle both string and list-based Gemini responses.
+    if isinstance(response, list):
+        response = "".join(
+            item if isinstance(item, str) else item.get("text", "")
+            for item in response
+        )
+
+    response = response.strip()
+
+    # Remove Markdown JSON code fences if present.
+    response = re.sub(
+        r"^```(?:json)?\s*|\s*```$",
+        "",
+        response,
+        flags=re.IGNORECASE
+    )
+
+    try:
+        result = json.loads(response)
+        answer = str(result.get("answer", "")).strip()
+        evidence_ids = result.get("evidence_ids", [])
+
+        if not isinstance(evidence_ids, list):
+            evidence_ids = []
+
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        answer = ""
+        evidence_ids = []
+
+    # Keep only valid evidence IDs.
+    valid_ids = {chunk["evidence_id"] for chunk in chunks}
+
+    evidence_ids = {
+        item for item in evidence_ids
+        if isinstance(item, str) and item in valid_ids
+    }
+
+    if not answer:
+        answer = "I couldn't verify an answer from the retrieved PDF excerpts."
+
+    # Build detailed source information from the supporting chunks only.
     sources = []
-    seen = set()
 
-    for metadata in metadatas:
-        filename = metadata.get("filename")
-        source_id = metadata.get("document_id")
-        key = (source_id, filename)
+    for chunk in chunks:
+        if chunk["evidence_id"] not in evidence_ids:
+            continue
 
-        if filename and key not in seen:
-            seen.add(key)
-            sources.append({
-                "filename": filename,
-                "document_id": source_id,
-            })
+        metadata = chunk["metadata"]
+
+        source = {
+            "id": chunk["chunk_id"],
+            "page_number": metadata.get("page_number"),
+            "filename": metadata.get("filename") or metadata.get("source"),
+            "content_type": metadata.get("content_type", "unknown"),
+            "document_id": metadata.get("document_id"),
+        }
+
+        # Include table ID only when available.
+        if metadata.get("table_id") is not None:
+            source["table_id"] = metadata["table_id"]
+
+        sources.append(source)
 
     return {
         "answer": answer,
-        "sources": sources,
+        "sources": sources
     }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# import json
+# import os
+#
+# from langchain_google_genai import ChatGoogleGenerativeAI
+# from langchain_core.messages import HumanMessage, AIMessage
+# from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+#
+# from retrieval_query_embedding import retrieve_chunks
+#
+#
+# llm = ChatGoogleGenerativeAI(
+#     model="gemini-3.5-flash-lite",
+#     google_api_key=os.environ["GEMINI_API_KEY"],
+# )
+#
+#
+# def content_to_text(content):
+#     """Convert Gemini response content into plain text."""
+#     if isinstance(content, str):
+#         return content.strip()
+#
+#     if isinstance(content, list):
+#         text_parts = []
+#
+#         for item in content:
+#             if isinstance(item, str):
+#                 text_parts.append(item)
+#             elif isinstance(item, dict):
+#                 text_parts.append(item.get("text", ""))
+#
+#         return "\n".join(part for part in text_parts if part).strip()
+#
+#     return str(content).strip()
+#
+#
+# contextualize_prompt = ChatPromptTemplate.from_messages([
+#     (
+#         "system",
+#         "Rewrite the latest question as a standalone question using "
+#         "the conversation history when needed. Do not answer it. "
+#         "Preserve its meaning and all relevant details.",
+#     ),
+#     MessagesPlaceholder("chat_history"),
+#     ("human", "{input}"),
+# ])
+#
+#
+# decompose_prompt = ChatPromptTemplate.from_messages([
+#     (
+#         "system",
+#         """Split the user's question into the smallest set of independent
+# questions needed to answer every part.
+#
+# Return ONLY a valid JSON array of strings.
+# If the question asks one thing, return one string.
+# If it asks multiple things, return one string for each part.
+# Keep each question self-contained and preserve important details.
+# Do not answer the questions.""",
+#     ),
+#     ("human", "{input}"),
+# ])
+#
+#
+# answer_prompt = ChatPromptTemplate.from_messages([
+#     (
+#         "system",
+#         """You answer questions using only the supplied PDF context.
+#
+# Answer the specific question directly and completely.
+# Do not use outside knowledge or information from other questions.
+# If the context does not contain the answer, say:
+# "That information was not found in the retrieved PDF content."
+#
+# Do not invent details or sources.
+#
+# PDF context:
+# {context}""",
+#     ),
+#     ("human", "{input}"),
+# ])
+#
+#
+# def make_chat_history(history):
+#     chat_history = []
+#
+#     for message in history or []:
+#         role = message.get("role")
+#         content = message.get("content", "")
+#
+#         if role == "user":
+#             chat_history.append(HumanMessage(content=content))
+#         elif role == "assistant":
+#             chat_history.append(AIMessage(content=content))
+#
+#     return chat_history
+#
+#
+# def get_source_list(metadatas):
+#     sources = []
+#     seen = set()
+#
+#     for metadata in metadatas:
+#         metadata = metadata or {}
+#         filename = metadata.get("filename")
+#         document_id = metadata.get("document_id")
+#         key = (document_id, filename)
+#
+#         if filename and key not in seen:
+#             seen.add(key)
+#             sources.append({
+#                 "filename": filename,
+#                 "document_id": document_id,
+#             })
+#
+#     return sources
+#
+#
+# def generate_answer(question, document_ids, history=None, n_results=5):
+#     chat_history = make_chat_history(history)
+#
+#     # 1. Rewrite follow-up questions so they make sense on their own.
+#     rewritten_response = (contextualize_prompt | llm).invoke({
+#         "input": question,
+#         "chat_history": chat_history,
+#     })
+#     rewritten = content_to_text(rewritten_response.content) or question
+#
+#     # 2. Split combined questions into separate retrieval tasks.
+#     decomposition_response = (decompose_prompt | llm).invoke({
+#         "input": rewritten,
+#     })
+#     decomposition_text = content_to_text(decomposition_response.content)
+#
+#     try:
+#         search_queries = json.loads(decomposition_text)
+#
+#         if not isinstance(search_queries, list):
+#             raise ValueError("Expected a JSON array.")
+#
+#         search_queries = [
+#             item.strip()
+#             for item in search_queries
+#             if isinstance(item, str) and item.strip()
+#         ]
+#     except (json.JSONDecodeError, ValueError):
+#         search_queries = [rewritten]
+#
+#     if not search_queries:
+#         search_queries = [rewritten]
+#
+#     # 3. Retrieve and answer each part independently.
+#     answer_parts = []
+#     all_sources = []
+#     seen_sources = set()
+#
+#     for index, search_query in enumerate(search_queries, start=1):
+#         results = retrieve_chunks(
+#             question=search_query,
+#             document_ids=document_ids,
+#             n_results=n_results,
+#         )
+#
+#         documents = results.get("documents", [[]])[0] or []
+#         metadatas = results.get("metadatas", [[]])[0] or []
+#
+#         context = "\n\n".join(
+#             document for document in documents if document
+#         )
+#
+#         if context.strip():
+#             answer_response = (answer_prompt | llm).invoke({
+#                 "input": search_query,
+#                 "context": context,
+#             })
+#             part_answer = content_to_text(answer_response.content)
+#         else:
+#             part_answer = (
+#                 "That information was not found in the retrieved PDF content."
+#             )
+#
+#         part_sources = get_source_list(metadatas)
+#
+#         # Keep the source list for this part separate from other parts.
+#         if part_sources:
+#             source_text = ", ".join(
+#                 source["filename"] for source in part_sources
+#             )
+#         else:
+#             source_text = "No source file was retrieved for this part."
+#
+#         answer_parts.append(
+#             f"**Part {index}**\n\n"
+#             f"{part_answer}\n\n"
+#             f"**Source:** {source_text}"
+#         )
+#
+#         for source in part_sources:
+#             key = (source["document_id"], source["filename"])
+#             if key not in seen_sources:
+#                 seen_sources.add(key)
+#                 all_sources.append(source)
+#
+#         # Debugging: inspect the exact retrieval for each part.
+#         print(f"\n--- Part {index}: {search_query} ---")
+#         for chunk_number, document in enumerate(documents, start=1):
+#             print(f"\nChunk {chunk_number}:\n{document}")
+#         print(f"Sources: {source_text}")
+#
+#     return {
+#         "answer": "\n\n---\n\n".join(answer_parts),
+#         "sources": all_sources,
+#     }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# import json
+# import os
+#
+# from langchain_google_genai import ChatGoogleGenerativeAI
+# from langchain_core.messages import HumanMessage, AIMessage
+# from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+#
+# from retrieval_query_embedding import retrieve_chunks
+#
+#
+# llm = ChatGoogleGenerativeAI(
+#     model="gemini-3.5-flash-lite",
+#     google_api_key=os.environ["GEMINI_API_KEY"],
+# )
+#
+#
+# def content_to_text(content):
+#     """Convert Gemini response content into plain text."""
+#     if isinstance(content, str):
+#         return content.strip()
+#
+#     if isinstance(content, list):
+#         text_parts = []
+#
+#         for item in content:
+#             if isinstance(item, str):
+#                 text_parts.append(item)
+#             elif isinstance(item, dict):
+#                 text_parts.append(item.get("text", ""))
+#
+#         return "\n".join(part for part in text_parts if part).strip()
+#
+#     return str(content).strip()
+#
+#
+# # Preserves follow-up question handling.
+# contextualize_prompt = ChatPromptTemplate.from_messages([
+#     (
+#         "system",
+#         "Rewrite the latest question as a standalone search query using "
+#         "the conversation history when needed. Do not answer it. "
+#         "Preserve its meaning and relevant details.",
+#     ),
+#     MessagesPlaceholder("chat_history"),
+#     ("human", "{input}"),
+# ])
+#
+#
+# # Splits combined questions into independent searches.
+# decompose_prompt = ChatPromptTemplate.from_messages([
+#     (
+#         "system",
+#         """Turn the user's question into the smallest set of independent
+# search queries needed to answer every part.
+#
+# Return ONLY a valid JSON array of strings. Do not answer the question.
+# If the question asks one thing, return one query.
+# If it asks multiple things, return a query for each part.
+# Preserve important details.""",
+#     ),
+#     ("human", "{input}"),
+# ])
+#
+#
+# answer_prompt = ChatPromptTemplate.from_messages([
+#     (
+#         "system",
+#         """You are a PDF question-answering assistant.
+#
+# Use only the retrieved PDF context to answer questions about the PDF.
+# Answer every part of the user's question. If the context supports one part
+# but not another, answer the supported part and clearly say which
+# information was not found in the provided content.
+#
+# Answer naturally and directly. Do not repeat the question or add an
+# introduction. Use clear, simple language. Use bullets or tables when helpful.
+# Do not say "Based on the document" or similar phrases.
+#
+# Retrieved PDF context:
+# {context}""",
+#     ),
+#     MessagesPlaceholder("chat_history"),
+#     ("human", "{input}"),
+# ])
+#
+#
+# def generate_answer(question, document_ids, history=None, n_results=5):
+#     chat_history = []
+#
+#     for message in history or []:
+#         role = message.get("role")
+#         content = message.get("content", "")
+#
+#         if role == "user":
+#             chat_history.append(HumanMessage(content=content))
+#         elif role == "assistant":
+#             chat_history.append(AIMessage(content=content))
+#
+#     # Step 1: Resolve follow-ups using the conversation history.
+#     rewritten_response = (contextualize_prompt | llm).invoke({
+#         "input": question,
+#         "chat_history": chat_history,
+#     })
+#     rewritten = content_to_text(rewritten_response.content) or question
+#
+#     # Step 2: Split the standalone question into search queries.
+#     decomposition_response = (decompose_prompt | llm).invoke({
+#         "input": rewritten,
+#     })
+#     decomposition_text = content_to_text(decomposition_response.content)
+#
+#     try:
+#         search_queries = json.loads(decomposition_text)
+#         if not isinstance(search_queries, list):
+#             raise ValueError("Expected a JSON array.")
+#
+#         search_queries = [
+#             item.strip()
+#             for item in search_queries
+#             if isinstance(item, str) and item.strip()
+#         ]
+#     except (json.JSONDecodeError, ValueError):
+#         search_queries = [rewritten]
+#
+#     if not search_queries:
+#         search_queries = [rewritten]
+#
+#     # Step 3: Retrieve for each part and merge unique chunks.
+#     combined = {}
+#
+#     for search_query in search_queries:
+#         results = retrieve_chunks(
+#             question=search_query,
+#             document_ids=document_ids,
+#             n_results=n_results,
+#         )
+#
+#         ids = results.get("ids", [[]])[0]
+#         documents = results.get("documents", [[]])[0]
+#         metadatas = results.get("metadatas", [[]])[0]
+#
+#         for chunk_id, document, metadata in zip(ids, documents, metadatas):
+#             if chunk_id not in combined:
+#                 combined[chunk_id] = {
+#                     "document": document or "",
+#                     "metadata": metadata or {},
+#                 }
+#
+#     retrieved_items = list(combined.values())
+#     documents = [item["document"] for item in retrieved_items]
+#     metadatas = [item["metadata"] for item in retrieved_items]
+#     context = "\n\n".join(documents)
+#
+#     # Debug output for checking retrieval.
+#     print("\n--- Search queries ---")
+#     for search_query in search_queries:
+#         print(search_query)
+#
+#     print("\n--- Retrieved chunks ---")
+#     for i, document in enumerate(documents, start=1):
+#         print(f"\nChunk {i}:\n{document}")
+#
+#     # Step 4: Answer the original question using the combined context.
+#     answer_response = (answer_prompt | llm).invoke({
+#         "input": question,
+#         "chat_history": chat_history,
+#         "context": context,
+#     })
+#     answer = content_to_text(answer_response.content)
+#
+#     # Keep the existing source collection behavior.
+#     sources = []
+#     seen = set()
+#
+#     for metadata in metadatas:
+#         filename = metadata.get("filename")
+#         source_id = metadata.get("document_id")
+#         key = (source_id, filename)
+#
+#         if filename and key not in seen:
+#             seen.add(key)
+#             sources.append({
+#                 "filename": filename,
+#                 "document_id": source_id,
+#             })
+#
+#     return {
+#         "answer": answer,
+#         "sources": sources,
+#     }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# import os
+# from google import genai
+# from langchain_google_genai import ChatGoogleGenerativeAI
+# from langchain_core.messages import HumanMessage, AIMessage
+# from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+#
+# from retrieval_query_embedding import retrieve_chunks
+#
+# client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+#
+# llm = ChatGoogleGenerativeAI(
+#     model="gemini-3.5-flash-lite",
+#     google_api_key=os.environ["GEMINI_API_KEY"],
+# )
+#
+#
+# def content_to_text(content):
+#     """Convert Gemini response content into plain text."""
+#     if isinstance(content, str):
+#         return content.strip()
+#
+#     if isinstance(content, list):
+#         text_parts = []
+#
+#         for item in content:
+#             if isinstance(item, str):
+#                 text_parts.append(item)
+#             elif isinstance(item, dict):
+#                 text_parts.append(item.get("text", ""))
+#             else:
+#                 text_parts.append(str(item))
+#
+#         return "\n".join(part for part in text_parts if part).strip()
+#
+#     return str(content).strip()
+#
+#
+# contextualize_prompt = ChatPromptTemplate.from_messages([
+#     (
+#         "system",
+#         "Rewrite the latest question as a standalone search query using "
+#         "the conversation history when needed. Do not answer it. "
+#         "Preserve its meaning and relevant details.",
+#     ),
+#     MessagesPlaceholder("chat_history"),
+#     ("human", "{input}"),
+# ])
+#
+# answer_prompt = ChatPromptTemplate.from_messages([
+#     (
+#         "system",
+#         """You are a PDF question-answering assistant.
+#
+# Use only the retrieved PDF context to answer questions about the PDF.
+# If the context does not contain the answer, clearly say the information
+# was not found in the provided content.
+#
+# Answer naturally and directly. Do not repeat the question or add an
+# introduction. Use clear, simple language. Use bullets or tables when helpful.
+# Do not say "Based on the document" or similar phrases.
+#
+# Retrieved PDF context:
+# {context}""",
+#     ),
+#     MessagesPlaceholder("chat_history"),
+#     ("human", "{input}"),
+# ])
+#
+#
+# def generate_answer(question, document_ids, history=None, n_results=5):
+#     chat_history = []
+#
+#     for message in history or []:
+#         role = message.get("role")
+#         content = message.get("content", "")
+#
+#         if role == "user":
+#             chat_history.append(HumanMessage(content=content))
+#         elif role == "assistant":
+#             chat_history.append(AIMessage(content=content))
+#
+#     rewritten_response = (contextualize_prompt | llm).invoke({
+#         "input": question,
+#         "chat_history": chat_history,
+#     })
+#     rewritten = content_to_text(rewritten_response.content)
+#
+#     results = retrieve_chunks(
+#         question=question,
+#         document_ids=document_ids,
+#         n_results=10,
+#     )
+#
+#     #debug code
+#     print("\n--- Retrieved chunks ---")
+#     for i, document in enumerate(results.get("documents", [[]])[0], start=1):
+#         print(f"\nChunk {i}:\n{document}")
+#
+#     documents = results.get("documents", [[]])[0]
+#     metadatas = results.get("metadatas", [[]])[0]
+#
+#     context = "\n\n".join(documents)
+#
+#     answer_response = (answer_prompt | llm).invoke({
+#         "input": question,
+#         "chat_history": chat_history,
+#         "context": context,
+#     })
+#     answer = content_to_text(answer_response.content)
+#
+#     # Cite only filenames represented in the retrieved chunks.
+#     sources = []
+#     seen = set()
+#
+#     for metadata in metadatas:
+#         filename = metadata.get("filename")
+#         source_id = metadata.get("document_id")
+#         key = (source_id, filename)
+#
+#         if filename and key not in seen:
+#             seen.add(key)
+#             sources.append({
+#                 "filename": filename,
+#                 "document_id": source_id,
+#             })
+#
+#     return {
+#         "answer": answer,
+#         "sources": sources,
+#     }
 
 
 
