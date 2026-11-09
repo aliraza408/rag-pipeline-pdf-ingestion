@@ -1,68 +1,117 @@
-import re
 from sentence_transformers import SentenceTransformer
 from chromadb_vector_store import collection
 
 model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
 
-def words(text):
-    return set(re.findall(r"[a-z0-9]+", str(text).lower()))
-
-
 def retrieve_chunks(question, document_ids, n_results=5):
     if not document_ids:
         raise ValueError("At least one document_id is required.")
 
-    where_filter = {"document_id": {"$in": document_ids}}
-
-    total_chunks = collection.count()
-    if total_chunks == 0:
+    question = str(question).strip()
+    if not question:
         return {"ids": [[]], "documents": [[]], "metadatas": [[]]}
 
-    # Search the whole question and separate question parts.
-    queries = [question]
-    queries.extend(
-        part.strip()
-        for part in question.replace("?", ".").split(".")
-        if part.strip() and part.strip() != question.strip()
+    if collection.count() == 0:
+        return {"ids": [[]], "documents": [[]], "metadatas": [[]]}
+
+    query_embedding = model.encode(question).tolist()
+
+    results = collection.query(
+        query_embeddings=[query_embedding],
+        where={"document_id": {"$in": document_ids}},
+        n_results=max(1, n_results),
+        include=["documents", "metadatas"],
     )
-    queries = list(dict.fromkeys(queries))
-
-    candidates = {}
-
-    def add_results(ids, documents, metadatas):
-        for chunk_id, document, metadata in zip(ids, documents, metadatas):
-            if chunk_id not in candidates:
-                candidates[chunk_id] = {
-                    "id": chunk_id,
-                    "document": document or "",
-                    "metadata": metadata or {},
-                }
-
-    # Retrieve semantic matches for each query.
-    for query in queries:
-        query_embedding = model.encode(query).tolist()
-
-        results = collection.query(
-            query_embeddings=[query_embedding],
-            where=where_filter,
-            n_results=min(max(n_results * 3, 15), total_chunks),
-            include=["documents", "metadatas"],
-        )
-
-        add_results(
-            results["ids"][0],
-            results["documents"][0],
-            results["metadatas"][0],
-        )
-
-    selected = list(candidates.values())[:n_results]
 
     return {
-        "ids": [[item["id"] for item in selected]],
-        "documents": [[item["document"] for item in selected]],
-        "metadatas": [[item["metadata"] for item in selected]],
+        "ids": results.get("ids", [[]]),
+        "documents": results.get("documents", [[]]),
+        "metadatas": results.get("metadatas", [[]]),
     }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# import re
+# from sentence_transformers import SentenceTransformer
+# from chromadb_vector_store import collection
+#
+# model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+#
+#
+# def words(text):
+#     return set(re.findall(r"[a-z0-9]+", str(text).lower()))
+#
+#
+# def retrieve_chunks(question, document_ids, n_results=5):
+#     if not document_ids:
+#         raise ValueError("At least one document_id is required.")
+#
+#     where_filter = {"document_id": {"$in": document_ids}}
+#
+#     total_chunks = collection.count()
+#     if total_chunks == 0:
+#         return {"ids": [[]], "documents": [[]], "metadatas": [[]]}
+#
+#     # Search the whole question and separate question parts.
+#     queries = [question]
+#     queries.extend(
+#         part.strip()
+#         for part in question.replace("?", ".").split(".")
+#         if part.strip() and part.strip() != question.strip()
+#     )
+#     queries = list(dict.fromkeys(queries))
+#
+#     candidates = {}
+#
+#     def add_results(ids, documents, metadatas):
+#         for chunk_id, document, metadata in zip(ids, documents, metadatas):
+#             if chunk_id not in candidates:
+#                 candidates[chunk_id] = {
+#                     "id": chunk_id,
+#                     "document": document or "",
+#                     "metadata": metadata or {},
+#                 }
+#
+#     # Retrieve semantic matches for each query.
+#     for query in queries:
+#         query_embedding = model.encode(query).tolist()
+#
+#         results = collection.query(
+#             query_embeddings=[query_embedding],
+#             where=where_filter,
+#             n_results=min(max(n_results * 3, 15), total_chunks),
+#             include=["documents", "metadatas"],
+#         )
+#
+#         add_results(
+#             results["ids"][0],
+#             results["documents"][0],
+#             results["metadatas"][0],
+#         )
+#
+#     selected = list(candidates.values())[:n_results]
+#
+#     return {
+#         "ids": [[item["id"] for item in selected]],
+#         "documents": [[item["document"] for item in selected]],
+#         "metadatas": [[item["metadata"] for item in selected]],
+#     }
 
 
 
