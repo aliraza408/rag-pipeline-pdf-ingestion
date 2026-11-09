@@ -6,6 +6,17 @@ from google import genai
 from google.genai import types
 
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+import time
+from google.genai.errors import ServerError
+
+def call_with_retry(call, attempts=4):
+    for attempt in range(attempts):
+        try:
+            return call()
+        except ServerError as e:
+            if getattr(e, "code", None) != 503 or attempt == attempts - 1:
+                raise
+            time.sleep(2 ** attempt)
 
 
 def extract_images(pdf_file, document_id):
@@ -49,7 +60,8 @@ def describe_image(image_path):
 
     mime_type = mimetypes.guess_type(image_path)[0] or "application/octet-stream"
 
-    response = client.models.generate_content(
+    # response = client.models.generate_content(
+    response = call_with_retry(lambda: client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=[
             types.Part.from_bytes(
@@ -64,6 +76,7 @@ def describe_image(image_path):
             """,
         ],
     )
+                               )
 
     return response.text or ""
 
