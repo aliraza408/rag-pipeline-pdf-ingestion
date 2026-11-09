@@ -232,8 +232,47 @@ def render_chat_history():
                 )
         else:
             answer_col, _ = st.columns([3, 1])
+
             with answer_col:
                 st.markdown(message["content"])
+
+                sources = message.get("sources", [])
+
+                if sources:
+                    # with st.expander(f"Sources ({len(sources)})", expanded=False):
+                    with st.expander(f"Sources", expanded=False):
+                        st.markdown(
+                            f"""
+                            <div style="text-align:right;margin:8px 0 14px;">
+                                <span style="
+                                    max-width:100%;
+                                    overflow-wrap:anywhere;
+                                "></span>
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
+                        )
+
+                        for index, source in enumerate(sources, start=1):
+                            # st.markdown(f"**Source {index}**")
+
+                            st.caption(f"ID: {source.get('id', 'N/A')}")
+                            st.caption(f"Filename: {source.get('filename') or 'N/A'}")
+                            st.caption(f"Page number: {source.get('page_number') or 'N/A'}")
+                            st.caption(f"Content type: {source.get('content_type') or 'N/A'}")
+
+                            if source.get("table_id") is not None:
+                                st.caption(f"Table ID: {source['table_id']}")
+
+                            st.caption(
+                                f"Document ID: {source.get('document_id') or 'N/A'}"
+                            )
+
+                            if index < len(sources):
+                                st.divider()
+
+                else:
+                    st.caption("Source: Not verified")
 
 
 def render_chunk_inspector():
@@ -482,7 +521,13 @@ if submitted and question.strip() and has_processed_documents:
                         for doc in st.session_state.processed_documents
                     ],
                     "question": user_question,
-                    "history": st.session_state.chat_history[:-1],
+                    "history": [
+                        {
+                            "role": message["role"],
+                            "content": message["content"]
+                        }
+                        for message in st.session_state.chat_history[:-1]
+                    ],
                     "n_results": 20,
                 },
                 timeout=300,
@@ -493,20 +538,11 @@ if submitted and question.strip() and has_processed_documents:
         answer = result["answer"]
         sources = result.get("sources", [])
 
-        source_names = sorted(
-            {
-                source["filename"]
-                for source in sources
-                if source.get("filename")
-            }
-        )
-
-        if source_names:
-            answer += "\n\n**Sources:** " + ", ".join(source_names)
-
-        st.session_state.chat_history.append(
-            {"role": "assistant", "content": answer}
-        )
+        st.session_state.chat_history.append({
+            "role": "assistant",
+            "content": answer,
+            "sources": sources
+        })
 
         st.session_state.status = ""
         st.session_state.status_type = "info"
