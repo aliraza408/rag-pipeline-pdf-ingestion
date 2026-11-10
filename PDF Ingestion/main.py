@@ -37,8 +37,16 @@ st.markdown(
     """
     <style>
     .block-container {
-        padding-top: 2rem;
+        padding-top: 1.3rem;
         padding-bottom: 175px;
+        
+        /* Reduce left and right margins */
+        max-width: 99vw;
+        width: 100%;
+        padding-left: 1.5rem;
+        padding-right: 1.5rem;
+        margin: 0 auto;
+        box-sizing: border-box;
     }
 
     .app-title {
@@ -144,7 +152,7 @@ st.markdown(
         color: #9ca3af;
         font-size: .85rem;
     }
-
+    
     @media (max-width: 900px) {
         .app-title {
             font-size: 1.8rem;
@@ -157,14 +165,11 @@ st.markdown(
 
 if has_processed_documents:
     st.markdown(
-        """
+    """
         <style>
-        .block-container {
-            max-width: 1600px;
-            margin: 0 auto;
-        }
         .st-key-bottom_composer {
-            width: min(1450px, 96vw);
+            # width: min(1450px, 96vw);
+            width: min(1024px, 96vw);
         }
         </style>
         """,
@@ -174,10 +179,6 @@ else:
     st.markdown(
         """
         <style>
-        .block-container {
-            max-width: 760px;
-            margin: 0 auto;
-        }
         .st-key-bottom_composer {
             width: min(760px, 94vw);
         }
@@ -209,7 +210,7 @@ def render_chat_history():
         )
         return
 
-    for message in st.session_state.chat_history:
+    for message_index, message in enumerate(st.session_state.chat_history):
         if message["role"] == "user":
             _, user_col = st.columns([1, 3])
             with user_col:
@@ -231,48 +232,70 @@ def render_chat_history():
                     unsafe_allow_html=True,
                 )
         else:
-            answer_col, _ = st.columns([3, 1])
+            with st.container():
+                sections = message.get("sections", [])
 
-            with answer_col:
-                st.markdown(message["content"])
+                if sections:
+                    for section_index, section in enumerate(sections):
 
-                sources = message.get("sources", [])
+                        # Display the individual question.
+                        st.markdown(f"**{section['question']}**")
 
-                if sources:
-                    # with st.expander(f"Sources ({len(sources)})", expanded=False):
-                    with st.expander(f"Sources", expanded=False):
-                        st.markdown(
-                            f"""
-                            <div style="text-align:right;margin:8px 0 14px;">
-                                <span style="
-                                    max-width:100%;
-                                    overflow-wrap:anywhere;
-                                "></span>
-                            </div>
-                            """,
-                            unsafe_allow_html=True,
-                        )
+                        # Display its answer.
+                        st.markdown(section["answer"])
 
-                        for index, source in enumerate(sources, start=1):
-                            # st.markdown(f"**Source {index}**")
+                        # Display sources belonging to this answer only.
+                        sources = section.get("sources", [])
 
-                            st.caption(f"ID: {source.get('id', 'N/A')}")
-                            st.caption(f"Filename: {source.get('filename') or 'N/A'}")
-                            st.caption(f"Page number: {source.get('page_number') or 'N/A'}")
-                            st.caption(f"Content type: {source.get('content_type') or 'N/A'}")
+                        if sources:
+                            # answer generation source expander
+                            with st.container(key=f"source_expander_{message_index}_{section_index}"):
+                                with st.expander(
+                                        f"Sources ({len(sources)})",
+                                        expanded=False
+                                ):
+                                    for index, source in enumerate(sources, start=1):
 
-                            if source.get("table_id") is not None:
-                                st.caption(f"Table ID: {source['table_id']}")
+                                        st.markdown(f"**Source {index}**")
 
-                            st.caption(
-                                f"Document ID: {source.get('document_id') or 'N/A'}"
-                            )
+                                        st.caption(
+                                            f"ID: {source.get('id') or 'N/A'}"
+                                        )
 
-                            if index < len(sources):
-                                st.divider()
+                                        st.caption(
+                                            f"Filename: {source.get('filename') or 'N/A'}"
+                                        )
+
+                                        st.caption(
+                                            f"Page number: {source.get('page_number') or 'N/A'}"
+                                        )
+
+                                        st.caption(
+                                            f"Content type: {source.get('content_type') or 'N/A'}"
+                                        )
+
+                                        if source.get("table_id") is not None:
+                                            st.caption(
+                                                f"Table ID: {source['table_id']}"
+                                            )
+
+                                        st.caption(
+                                            f"Document ID: {source.get('document_id') or 'N/A'}"
+                                        )
+
+                                        if index < len(sources):
+                                            st.divider()
+
+
+                        else:
+                            st.caption("Source: Not verified")
+
+                        if section_index < len(sections) - 1:
+                            st.divider()
 
                 else:
-                    st.caption("Source: Not verified")
+                    # Backward compatibility for older chat messages.
+                    st.markdown(message["content"])
 
 
 def render_chunk_inspector():
@@ -368,7 +391,7 @@ def render_chunk_inspector():
 
 # ---------- MAIN CONTENT ----------
 if has_processed_documents:
-    chat_col, chunks_col = st.columns([0.95, 1.25], gap="large")
+    chat_col, chunks_col = st.columns([0.95, 1.25], gap="small")
 
     with chat_col:
         with st.container(border=True):
@@ -446,7 +469,7 @@ with st.container(key="bottom_composer"):
                 label_visibility="collapsed",
                 disabled=not has_processed_documents,
             )
-
+        #Ask questiion button
         with arrow_col:
             submitted = st.form_submit_button(
                 "↑",
@@ -477,10 +500,23 @@ if process_clicked:
         if not documents:
             raise ValueError("The API did not return any processed documents.")
 
-        st.session_state.processed_documents = documents
+        # Preserve previously processed PDFs and update reprocessed PDFs.
+        existing_documents = {
+            doc["document_id"]: doc
+            for doc in st.session_state.processed_documents
+        }
+
+        for document in documents:
+            existing_documents[document["document_id"]] = document
+
+        st.session_state.processed_documents = list(
+            existing_documents.values()
+        )
+
+        # Rebuild chunks for all processed PDFs.
         st.session_state.chunks = [
             chunk
-            for document in documents
+            for document in st.session_state.processed_documents
             for chunk in document.get("chunks", [])
         ]
 
@@ -536,12 +572,12 @@ if submitted and question.strip() and has_processed_documents:
             result = response.json()
 
         answer = result["answer"]
-        sources = result.get("sources", [])
+        sections = result.get("sections", [])
 
         st.session_state.chat_history.append({
             "role": "assistant",
             "content": answer,
-            "sources": sources
+            "sections": sections
         })
 
         st.session_state.status = ""
