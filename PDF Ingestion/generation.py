@@ -6,6 +6,8 @@ from sentence_transformers import SentenceTransformer
 
 from chromadb_vector_store import collection
 
+
+# ---------- MODELS ----------
 # gemini-3.8-flash
 # gemini-3.6-flash
 # gemini-3.5-flash-lite
@@ -15,31 +17,128 @@ llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
 embedding_model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
 
-def get_source_list(metadatas):
-    """Return unique source filenames only."""
+# ---------- RESPONSE HELPERS ----------
+def get_response_text(response):
+    content = response.content
+
+    if isinstance(content, list):
+        content = "".join(
+            item if isinstance(item, str) else item.get("text", "")
+            for item in content
+            if isinstance(item, (str, dict))
+        )
+
+    return content.strip()
+
+
+def parse_json_response(response):
+    response = get_response_text(response)
+
+    response = re.sub(
+        r"^```(?:json)?\s*|\s*```$",
+        "",
+        response,
+        flags=re.IGNORECASE
+    )
+
+    return json.loads(response)
+
+
+# ---------- QUESTION DECOMPOSITION ----------
+def decompose_question(question, history=None):
+    """
+    Split a combined question into independent questions.
+    Resolve follow-up questions using conversation history.
+    """
+
+    history_text = "\n".join(
+        f"{item.get('role', 'user')}: {item.get('content', '')}"
+        for item in (history or [])
+        if isinstance(item, dict)
+    )
+
+    prompt = f"""
+        Convert the latest user message into independent, self-contained questions.
+        
+        Rules:
+        1. Split the message only if it contains multiple distinct questions or requests.
+        2. Keep a single question as one question.
+        3. Resolve follow-up references using conversation history.
+        4. Each question must be understandable independently.
+        5. Preserve the original meaning and do not add unrelated questions.
+        6. Do not answer the questions.
+        
+        Return valid JSON with exactly one key:
+        "questions": a list of question strings.
+        
+        Conversation history:
+        {history_text or "No previous conversation."}
+        
+        Latest user message:
+        {question}
+        """
+
+    try:
+        result = parse_json_response(llm.invoke(prompt))
+        questions = result.get("questions", [])
+
+        if isinstance(questions, list):
+            questions = [
+                item.strip()
+                for item in questions
+                if isinstance(item, str) and item.strip()
+            ]
+
+            if questions:
+                return questions
+
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        pass
+
+    # Fallback: process the original question as one question.
+    return [question]
+
+
+# ---------- SOURCE METADATA ----------
+def get_sources(chunks, evidence_ids):
+    """Return metadata only for chunks supporting this answer."""
+
     sources = []
 
-    for metadata in metadatas:
-        filename = metadata.get("filename") or metadata.get("source")
-        if filename:
-            filename = str(filename).replace("\\", "/").split("/")[-1]
-            if filename not in sources:
-                sources.append(filename)
+    for chunk in chunks:
+        if chunk["evidence_id"] not in evidence_ids:
+            continue
+
+        metadata = chunk["metadata"]
+
+        source = {
+            "id": chunk["chunk_id"],
+            "filename": (
+                metadata.get("filename")
+                or metadata.get("source")
+            ),
+            "page_number": metadata.get("page_number"),
+            "content_type": metadata.get("content_type", "unknown"),
+            "document_id": metadata.get("document_id"),
+        }
+
+        if metadata.get("table_id") is not None:
+            source["table_id"] = metadata["table_id"]
+
+        sources.append(source)
 
     return sources
 
 
-def generate_answer(question, document_ids, history=None, n_results=5):
-    if not document_ids:
-        return {
-            "answer": "Please select at least one PDF.",
-            "sources": []
-        }
+# ---------- INDIVIDUAL QUESTION ANSWERING ----------
+def generate_single_answer(question, document_ids, n_results=5):
+    """
+    Retrieve relevant chunks and generate an answer
+    for one independent question.
+    """
 
-    # Embed the question using the same model used for PDF chunks.
     query_embedding = embedding_model.encode(question).tolist()
 
-    # Retrieve relevant chunks from selected documents only.
     results = collection.query(
         query_embeddings=[query_embedding],
         n_results=n_results,
@@ -53,15 +152,17 @@ def generate_answer(question, document_ids, history=None, n_results=5):
 
     if not documents:
         return {
+            "question": question,
             "answer": "I couldn't find relevant information in the selected PDFs.",
             "sources": []
         }
 
-    # Assign temporary IDs for the model to identify supporting evidence.
+    # Prepare retrieved chunks with temporary evidence IDs.
     chunks = []
 
     for index, (chunk_id, document, metadata) in enumerate(
-        zip(chunk_ids, documents, metadatas), start=1
+        zip(chunk_ids, documents, metadatas),
+        start=1
     ):
         chunks.append({
             "evidence_id": f"C{index}",
@@ -75,58 +176,34 @@ def generate_answer(question, document_ids, history=None, n_results=5):
         for chunk in chunks
     )
 
-    history_text = ""
-    if history:
-        history_text = "\n".join(
-            f"{item.get('role', 'user')}: {item.get('content', '')}"
-            for item in history
-        )
-
     prompt = f"""
-Answer ONLY the latest question using the supplied PDF excerpts.
-
-Use conversation history only to understand follow-up references.
-Do not answer previous questions again.
-
-Return valid JSON with exactly these keys:
-- "answer": a clear, well-formatted answer to the latest question.
-- "evidence_ids": a list of excerpt IDs that directly support the answer.
-
-Use only the excerpt IDs provided. Do not invent IDs.
-If the excerpts do not contain enough information, explain that
-and return an empty evidence_ids list.
-
-Conversation history:
-{history_text or "No previous conversation."}
-
-Latest question:
-{question}
-
-PDF excerpts:
-{context}
-"""
-
-    response = llm.invoke(prompt).content
-
-    # Handle both string and list-based Gemini responses.
-    if isinstance(response, list):
-        response = "".join(
-            item if isinstance(item, str) else item.get("text", "")
-            for item in response
-        )
-
-    response = response.strip()
-
-    # Remove Markdown JSON code fences if present.
-    response = re.sub(
-        r"^```(?:json)?\s*|\s*```$",
-        "",
-        response,
-        flags=re.IGNORECASE
-    )
+        Answer ONLY the following question using the supplied PDF excerpts.
+        
+        Instructions:
+        - Provide a clear, readable and well-structured answer.
+        - Use numbered steps or bullet points when appropriate.
+        - Do not answer any other question.
+        - Do not use information outside the supplied excerpts.
+        - Do not invent facts or citations.
+        
+        Return valid JSON with exactly these keys:
+        - "answer": the answer to the question.
+        - "evidence_ids": a list of excerpt IDs that directly support the answer.
+        
+        Use only the excerpt IDs provided.
+        If the excerpts do not contain enough information, explain this
+        and return an empty evidence_ids list.
+        
+        Question:
+        {question}
+        
+        PDF excerpts:
+        {context}
+        """
 
     try:
-        result = json.loads(response)
+        result = parse_json_response(llm.invoke(prompt))
+
         answer = str(result.get("answer", "")).strip()
         evidence_ids = result.get("evidence_ids", [])
 
@@ -137,8 +214,11 @@ PDF excerpts:
         answer = ""
         evidence_ids = []
 
-    # Keep only valid evidence IDs.
-    valid_ids = {chunk["evidence_id"] for chunk in chunks}
+    # Validate the evidence IDs returned by Gemini.
+    valid_ids = {
+        chunk["evidence_id"]
+        for chunk in chunks
+    }
 
     evidence_ids = {
         item for item in evidence_ids
@@ -148,32 +228,54 @@ PDF excerpts:
     if not answer:
         answer = "I couldn't verify an answer from the retrieved PDF excerpts."
 
-    # Build detailed source information from the supporting chunks only.
-    sources = []
-
-    for chunk in chunks:
-        if chunk["evidence_id"] not in evidence_ids:
-            continue
-
-        metadata = chunk["metadata"]
-
-        source = {
-            "id": chunk["chunk_id"],
-            "page_number": metadata.get("page_number"),
-            "filename": metadata.get("filename") or metadata.get("source"),
-            "content_type": metadata.get("content_type", "unknown"),
-            "document_id": metadata.get("document_id"),
-        }
-
-        # Include table ID only when available.
-        if metadata.get("table_id") is not None:
-            source["table_id"] = metadata["table_id"]
-
-        sources.append(source)
+    # Get sources belonging only to this answer.
+    sources = get_sources(chunks, evidence_ids)
 
     return {
+        "question": question,
         "answer": answer,
         "sources": sources
+    }
+
+
+# ---------- MAIN ANSWER GENERATION ----------
+def generate_answer(question, document_ids, history=None, n_results=5):
+    """
+    Decompose combined questions, retrieve independently,
+    and return individual answers with their own sources.
+    """
+
+    if not document_ids:
+        return {
+            "answer": "Please select at least one PDF.",
+            "sections": []
+        }
+
+    # Step 1: Decompose the user's question.
+    questions = decompose_question(question, history)
+
+    # Step 2: Process each question independently.
+    sections = []
+
+    for sub_question in questions:
+        section = generate_single_answer(
+            question=sub_question,
+            document_ids=document_ids,
+            n_results=n_results
+        )
+
+        sections.append(section)
+
+    # Step 3: Combine answer text for API compatibility.
+    combined_answer = "\n\n".join(
+        section["answer"]
+        for section in sections
+    )
+
+    # Keep sources separate inside their respective sections.
+    return {
+        "answer": combined_answer,
+        "sections": sections
     }
 
 
