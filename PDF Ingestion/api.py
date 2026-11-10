@@ -2,6 +2,7 @@ import io
 import uuid
 from typing import Any
 import traceback
+import hashlib
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
@@ -9,7 +10,7 @@ from pydantic import BaseModel, Field
 from ingestion import extract_pdf
 from chunking import create_recursive_character_chunks
 from embedding import create_embeddings
-from chromadb_vector_store import store_embeddings
+from chromadb_vector_store import store_embeddings, replace_document_embeddings
 from generation import generate_answer
 from image_processing import extract_images, create_image_chunks
 
@@ -52,7 +53,11 @@ async def process_documents(files: list[UploadFile] = File(...)):
                 detail=f"{file.filename} is empty.",
             )
 
-        document_id = str(uuid.uuid4())
+        document_hash = hashlib.sha256(pdf_bytes).hexdigest()
+
+        document_id = str(
+            uuid.uuid5(uuid.NAMESPACE_URL, document_hash)
+        )
         pdf_file = io.BytesIO(pdf_bytes)
         pdf_file.name = file.filename
 
@@ -74,12 +79,20 @@ async def process_documents(files: list[UploadFile] = File(...)):
             # across separate uploads.
             for index, chunk in enumerate(chunks):
                 chunk["chunk_id"] = f"{document_id}_{index}"
+
                 metadata = chunk.setdefault("metadata", {})
                 metadata["document_id"] = document_id
                 metadata["filename"] = file.filename
+                metadata["document_hash"] = document_hash
 
             embeddings = create_embeddings(chunks)
-            store_embeddings(chunks, embeddings)
+
+            replace_document_embeddings(
+                document_id=document_id,
+                chunks=chunks,
+                embeddings=embeddings
+            )
+            # store_embeddings(chunks, embeddings)
 
             DOCUMENT_CHUNKS[document_id] = chunks
             DOCUMENT_NAMES[document_id] = file.filename
@@ -150,7 +163,7 @@ def ask_question(request: QuestionRequest):
         )
         return {
             "answer": result["answer"],
-            "sources": result["sources"],
+            "sections": result["sections"]
         }
     except Exception as exc:
         traceback.print_exc()
