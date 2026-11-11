@@ -7,12 +7,12 @@ import hashlib
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from ingestion import extract_pdf
-from chunking import create_recursive_character_chunks
-from embedding import create_embeddings
-from chromadb_vector_store import store_embeddings, replace_document_embeddings
-from generation import generate_answer
-from image_processing import extract_images, create_image_chunks
+from rag.ingestion import extract_pdf
+from rag.chunking import create_recursive_character_chunks
+from rag.embedding import create_embeddings
+from rag.chromadb_vector_store import replace_document_embeddings
+from rag.generation import generate_answer
+from rag.image_processing import extract_images, create_image_chunks
 
 app = FastAPI(title="PDF RAG API", version="1.0.0")
 

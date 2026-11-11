@@ -4,7 +4,7 @@ import re
 from langchain_google_genai import ChatGoogleGenerativeAI
 from sentence_transformers import SentenceTransformer
 
-from chromadb_vector_store import collection
+from rag.chromadb_vector_store import collection
 
 
 # ---------- MODELS ----------

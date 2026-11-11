@@ -1,5 +1,5 @@
 from sentence_transformers import SentenceTransformer
-from chromadb_vector_store import collection
+from rag.chromadb_vector_store import collection
 
 model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 

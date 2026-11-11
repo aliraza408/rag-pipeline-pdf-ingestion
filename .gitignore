@@ -1,0 +1,20 @@
+
+# Environment variables
+.env
+
+# Virtual environments
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# PyCharm settings
+.idea/
+
+# Log files
+*.log
+
+# ChromaDB data
+data/chroma_data/
