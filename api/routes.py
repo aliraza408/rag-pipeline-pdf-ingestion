@@ -14,7 +14,11 @@ from rag.chromadb_vector_store import replace_document_embeddings
 from rag.generation import generate_answer
 from rag.image_processing import extract_images, create_image_chunks
 
+from auth.routes import router as auth_router
+
 app = FastAPI(title="PDF RAG API", version="1.0.0")
+
+app.include_router(auth_router)
 
 DOCUMENT_CHUNKS: dict[str, list[dict[str, Any]]] = {}
 DOCUMENT_NAMES: dict[str, str] = {}
