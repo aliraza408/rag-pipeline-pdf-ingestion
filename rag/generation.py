@@ -131,7 +131,7 @@ def get_sources(chunks, evidence_ids):
 
 
 # ---------- INDIVIDUAL QUESTION ANSWERING ----------
-def generate_single_answer(question, document_ids, n_results=5):
+def generate_single_answer(question, document_ids, user_id, n_results=5):
     """
     Retrieve relevant chunks and generate an answer
     for one independent question.
@@ -142,7 +142,12 @@ def generate_single_answer(question, document_ids, n_results=5):
     results = collection.query(
         query_embeddings=[query_embedding],
         n_results=n_results,
-        where={"document_id": {"$in": document_ids}},
+        where={
+            "$and": [
+                {"document_id": {"$in": document_ids}},
+                {"user_id": str(user_id)}
+            ]
+        },
         include=["documents", "metadatas"],
     )
 
@@ -239,7 +244,7 @@ def generate_single_answer(question, document_ids, n_results=5):
 
 
 # ---------- MAIN ANSWER GENERATION ----------
-def generate_answer(question, document_ids, history=None, n_results=5):
+def generate_answer(question, document_ids, user_id, history=None, n_results=5):
     """
     Decompose combined questions, retrieve independently,
     and return individual answers with their own sources.
@@ -261,6 +266,7 @@ def generate_answer(question, document_ids, history=None, n_results=5):
         section = generate_single_answer(
             question=sub_question,
             document_ids=document_ids,
+            user_id=user_id,
             n_results=n_results
         )
 
