@@ -4,7 +4,7 @@ from typing import Any
 import traceback
 import hashlib
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile, Depends
 from pydantic import BaseModel, Field
 
 from rag.ingestion import extract_pdf
@@ -15,6 +15,9 @@ from rag.generation import generate_answer
 from rag.image_processing import extract_images, create_image_chunks
 
 from auth.routes import router as auth_router
+from auth.dependencies import get_current_user
+
+from database.models import User
 
 app = FastAPI(title="PDF RAG API", version="1.0.0")
 
@@ -22,6 +25,7 @@ app.include_router(auth_router)
 
 DOCUMENT_CHUNKS: dict[str, list[dict[str, Any]]] = {}
 DOCUMENT_NAMES: dict[str, str] = {}
+DOCUMENT_OWNERS: dict[str, int] = {}
 
 
 class QuestionRequest(BaseModel):
@@ -37,7 +41,7 @@ def health():
 
 
 @app.post("/process")
-async def process_documents(files: list[UploadFile] = File(...)):
+async def process_documents(files: list[UploadFile] = File(...), current_user: User = Depends(get_current_user)):
     if not files:
         raise HTTPException(status_code=400, detail="Please upload at least one PDF.")
 
@@ -60,7 +64,10 @@ async def process_documents(files: list[UploadFile] = File(...)):
         document_hash = hashlib.sha256(pdf_bytes).hexdigest()
 
         document_id = str(
-            uuid.uuid5(uuid.NAMESPACE_URL, document_hash)
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"{current_user.id}:{document_hash}"
+            )
         )
         pdf_file = io.BytesIO(pdf_bytes)
         pdf_file.name = file.filename
@@ -88,6 +95,7 @@ async def process_documents(files: list[UploadFile] = File(...)):
                 metadata["document_id"] = document_id
                 metadata["filename"] = file.filename
                 metadata["document_hash"] = document_hash
+                metadata["user_id"] = str(current_user.id)
 
             embeddings = create_embeddings(chunks)
 
@@ -100,6 +108,7 @@ async def process_documents(files: list[UploadFile] = File(...)):
 
             DOCUMENT_CHUNKS[document_id] = chunks
             DOCUMENT_NAMES[document_id] = file.filename
+            DOCUMENT_OWNERS[document_id] = current_user.id
 
             processed.append({
                 "document_id": document_id,
@@ -121,13 +130,30 @@ async def process_documents(files: list[UploadFile] = File(...)):
 
 
 @app.get("/chunks/{document_id}")
-def get_chunks(document_id: str):
+def get_chunks(
+    document_id: str,
+    current_user: User = Depends(get_current_user)
+):
+    owner_id = DOCUMENT_OWNERS.get(document_id)
+
+    if owner_id is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found."
+        )
+
+    if owner_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="You do not have permission to access this document."
+        )
+
     chunks = DOCUMENT_CHUNKS.get(document_id)
 
     if chunks is None:
         raise HTTPException(
             status_code=404,
-            detail="Chunk data was not found. Process the PDF again or restart the API.",
+            detail="Chunk data is unavailable. Process the PDF again."
         )
 
     return {
@@ -139,38 +165,57 @@ def get_chunks(document_id: str):
 
 
 @app.post("/ask")
-def ask_question(request: QuestionRequest):
+def ask_question(
+    request: QuestionRequest,
+    current_user: User = Depends(get_current_user)
+):
     if not request.document_ids:
-        raise HTTPException(status_code=400, detail="Select at least one PDF.")
-
-    missing_ids = [
-        document_id
-        for document_id in request.document_ids
-        if document_id not in DOCUMENT_CHUNKS
-    ]
-    if missing_ids:
         raise HTTPException(
-            status_code=404,
-            detail="One or more selected PDFs are not available in this API session. Process them again.",
+            status_code=400,
+            detail="Select at least one PDF."
         )
 
+    for document_id in request.document_ids:
+
+        owner_id = DOCUMENT_OWNERS.get(document_id)
+
+        if owner_id is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Document {document_id} not found."
+            )
+
+        if owner_id != current_user.id:
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have permission to access one or more selected documents."
+            )
+
     question = request.question.strip()
+
     if not question:
-        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+        raise HTTPException(
+            status_code=400,
+            detail="Question cannot be empty."
+        )
 
     try:
         result = generate_answer(
             question=question,
             document_ids=request.document_ids,
+            user_id=current_user.id,
             history=request.history,
             n_results=request.n_results,
         )
+
         return {
             "answer": result["answer"],
             "sections": result["sections"]
         }
+
     except Exception as exc:
         traceback.print_exc()
+
         raise HTTPException(
             status_code=500,
             detail=f"Answer generation failed: {exc}",
