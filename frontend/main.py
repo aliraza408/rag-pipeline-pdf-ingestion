@@ -189,6 +189,14 @@ else:
         unsafe_allow_html=True,
     )
 
+#---------- Streamlit frontend to send JWT ----------
+
+def get_auth_headers():
+    return {
+        "Authorization": (
+            f"Bearer {st.session_state.access_token}"
+        )
+    }
 
 
 # ---------- AUTHENTICATION UI ----------
@@ -676,9 +684,15 @@ if process_clicked:
         ]
 
         with st.spinner("Processing PDFs is in progress..."):
+            # response = requests.post(
+            #     f"{API_BASE_URL}/process",
+            #     files=files_payload,
+            #     timeout=REQUEST_TIMEOUT,
+            # )
             response = requests.post(
                 f"{API_BASE_URL}/process",
                 files=files_payload,
+                headers=get_auth_headers(),
                 timeout=REQUEST_TIMEOUT,
             )
             response.raise_for_status()
@@ -754,6 +768,7 @@ if submitted and question.strip() and has_processed_documents:
                     ],
                     "n_results": 20,
                 },
+                headers=get_auth_headers(),
                 timeout=300,
             )
             response.raise_for_status()
