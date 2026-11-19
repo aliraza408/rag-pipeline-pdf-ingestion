@@ -47,6 +47,31 @@ def store_embeddings(chunks, embeddings):
     print("Chunks and embeddings stored in ChromaDB successfully!")
 
 
+def get_document_chunks(document_id, user_id):
+    """Retrieve all chunks belonging to a specific user's document."""
+
+    results = collection.get(
+        where={
+            "$and": [
+                {"document_id": document_id},
+                {"user_id": str(user_id)}
+            ]
+        },
+        include=["documents", "metadatas"]
+    )
+
+    chunks = []
+
+    for i, chunk_id in enumerate(results["ids"]):
+        chunks.append({
+            "chunk_id": chunk_id,
+            "content": results["documents"][i],
+            "metadata": results["metadatas"][i]
+        })
+
+    return chunks
+
+
 def delete_document(document_id):
     """Delete all chunks belonging to one document."""
 
