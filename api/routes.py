@@ -30,7 +30,6 @@ app.include_router(auth_router)
 
 DOCUMENT_CHUNKS: dict[str, list[dict[str, Any]]] = {}
 DOCUMENT_NAMES: dict[str, str] = {}
-DOCUMENT_OWNERS: dict[str, int] = {}
 
 
 class QuestionRequest(BaseModel):
@@ -96,7 +95,6 @@ async def process_documents(
             )
 
             DOCUMENT_NAMES[existing_document.document_id] = existing_document.filename
-            DOCUMENT_OWNERS[existing_document.document_id] = current_user.id
 
             if existing_chunks is None:
                 existing_chunks = get_document_chunks(
@@ -170,7 +168,6 @@ async def process_documents(
             # store_embeddings(chunks, embeddings)
             DOCUMENT_CHUNKS[document_id] = chunks
             DOCUMENT_NAMES[document_id] = file.filename
-            DOCUMENT_OWNERS[document_id] = current_user.id
 
             processed.append({
                 "document_id": document_id,
@@ -193,28 +190,32 @@ async def process_documents(
     }
 
 
+
 @app.get("/chunks/{document_id}")
 def get_chunks(
     document_id: str,
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
 ):
-    owner_id = DOCUMENT_OWNERS.get(document_id)
+    # Check document ownership in PostgreSQL
+    document = db.query(Document).filter(
+        Document.document_id == document_id,
+        Document.user_id == current_user.id
+    ).first()
 
-    if owner_id is None:
+    if document is None:
         raise HTTPException(
             status_code=404,
-            detail="Document not found."
+            detail="Document not found or you do not have permission to access it."
         )
 
-    if owner_id != current_user.id:
-        raise HTTPException(
-            status_code=403,
-            detail="You do not have permission to access this document."
-        )
+    # Retrieve chunks from ChromaDB
+    chunks = get_document_chunks(
+        document_id=document_id,
+        user_id=current_user.id
+    )
 
-    chunks = DOCUMENT_CHUNKS.get(document_id)
-
-    if chunks is None:
+    if not chunks:
         raise HTTPException(
             status_code=404,
             detail="Chunk data is unavailable. Process the PDF again."
@@ -222,16 +223,19 @@ def get_chunks(
 
     return {
         "document_id": document_id,
-        "filename": DOCUMENT_NAMES.get(document_id, ""),
+        "filename": document.filename,
         "chunk_count": len(chunks),
         "chunks": chunks,
     }
 
 
+
+
 @app.post("/ask")
 def ask_question(
     request: QuestionRequest,
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
 ):
     if not request.document_ids:
         raise HTTPException(
@@ -239,20 +243,18 @@ def ask_question(
             detail="Select at least one PDF."
         )
 
+    # Verify that all selected documents belong to the current user
     for document_id in request.document_ids:
 
-        owner_id = DOCUMENT_OWNERS.get(document_id)
+        document = db.query(Document).filter(
+            Document.document_id == document_id,
+            Document.user_id == current_user.id
+        ).first()
 
-        if owner_id is None:
+        if document is None:
             raise HTTPException(
                 status_code=404,
-                detail=f"Document {document_id} not found."
-            )
-
-        if owner_id != current_user.id:
-            raise HTTPException(
-                status_code=403,
-                detail="You do not have permission to access one or more selected documents."
+                detail="One or more documents were not found or you do not have permission to access them."
             )
 
     question = request.question.strip()
@@ -285,45 +287,6 @@ def ask_question(
             detail=f"Answer generation failed: {exc}",
         ) from exc
 
-
-def custom_openapi():
-    if app.openapi_schema:
-        return app.openapi_schema
-
-    schema = get_openapi(
-        title=app.title,
-        version=app.version,
-        routes=app.routes,
-    )
-
-    # Use OpenAPI 3.0.3 for Swagger file upload compatibility
-    schema["openapi"] = "3.0.3"
-
-    components = schema.get("components", {}).get("schemas", {})
-
-    for component in components.values():
-        properties = component.get("properties", {})
-
-        for prop in properties.values():
-
-            # Handle multiple file uploads
-            if prop.get("type") == "array":
-                items = prop.get("items", {})
-
-                if items.get("contentMediaType") == "application/octet-stream":
-                    items.pop("contentMediaType", None)
-                    items["format"] = "binary"
-
-            # Handle single file uploads
-            elif prop.get("contentMediaType") == "application/octet-stream":
-                prop.pop("contentMediaType", None)
-                prop["format"] = "binary"
-
-    app.openapi_schema = schema
-    return app.openapi_schema
-
-
-app.openapi = custom_openapi
 
 
 
