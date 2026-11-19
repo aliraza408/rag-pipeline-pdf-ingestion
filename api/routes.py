@@ -5,19 +5,24 @@ import traceback
 import hashlib
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, Depends
+from fastapi.openapi.utils import get_openapi
 from pydantic import BaseModel, Field
 
 from rag.ingestion import extract_pdf
 from rag.chunking import create_recursive_character_chunks
 from rag.embedding import create_embeddings
-from rag.chromadb_vector_store import replace_document_embeddings
+from rag.chromadb_vector_store import replace_document_embeddings, get_document_chunks
 from rag.generation import generate_answer
 from rag.image_processing import extract_images, create_image_chunks
 
 from auth.routes import router as auth_router
 from auth.dependencies import get_current_user
 
-from database.models import User
+from database.models import User, Document
+from database.connection import get_db
+from sqlalchemy.orm import Session
+
+from datetime import datetime, timezone
 
 app = FastAPI(title="PDF RAG API", version="1.0.0")
 
@@ -41,7 +46,11 @@ def health():
 
 
 @app.post("/process")
-async def process_documents(files: list[UploadFile] = File(...), current_user: User = Depends(get_current_user)):
+async def process_documents(
+    files: list[UploadFile] = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
     if not files:
         raise HTTPException(status_code=400, detail="Please upload at least one PDF.")
 
@@ -66,9 +75,48 @@ async def process_documents(files: list[UploadFile] = File(...), current_user: U
         document_id = str(
             uuid.uuid5(
                 uuid.NAMESPACE_URL,
-                f"{current_user.id}:{document_hash}"
+                f"{current_user.id}:{file.filename}:{document_hash}"
             )
         )
+
+        # Check whether the same user uploaded
+        # the same filename with identical content
+
+        existing_document = db.query(Document).filter(
+            Document.user_id == current_user.id,
+            Document.filename == file.filename,
+            Document.document_hash == document_hash
+        ).first()
+
+        if existing_document:
+
+            # Retrieve previously processed chunks
+            existing_chunks = DOCUMENT_CHUNKS.get(
+                existing_document.document_id
+            )
+
+            DOCUMENT_NAMES[existing_document.document_id] = existing_document.filename
+            DOCUMENT_OWNERS[existing_document.document_id] = current_user.id
+
+            if existing_chunks is None:
+                existing_chunks = get_document_chunks(
+                    document_id=existing_document.document_id,
+                    user_id=current_user.id
+                )
+
+                DOCUMENT_CHUNKS[existing_document.document_id] = existing_chunks
+
+            processed.append({
+                "document_id": existing_document.document_id,
+                "filename": existing_document.filename,
+                "chunk_count": existing_document.total_chunks,
+                "chunks": existing_chunks,
+                "message": "This document has already been uploaded."
+            })
+
+            continue
+
+
         pdf_file = io.BytesIO(pdf_bytes)
         pdf_file.name = file.filename
 
@@ -104,8 +152,22 @@ async def process_documents(files: list[UploadFile] = File(...), current_user: U
                 chunks=chunks,
                 embeddings=embeddings
             )
-            # store_embeddings(chunks, embeddings)
 
+            # Create a new document record in PostgreSQL
+            new_document = Document(
+                document_id=document_id,
+                filename=file.filename,
+                user_id=current_user.id,
+                total_chunks=len(chunks),
+                document_hash=document_hash,
+                version=1
+            )
+
+            db.add(new_document)
+            db.commit()
+
+
+            # store_embeddings(chunks, embeddings)
             DOCUMENT_CHUNKS[document_id] = chunks
             DOCUMENT_NAMES[document_id] = file.filename
             DOCUMENT_OWNERS[document_id] = current_user.id
@@ -118,6 +180,8 @@ async def process_documents(files: list[UploadFile] = File(...), current_user: U
             })
 
         except Exception as exc:
+            db.rollback()
+
             raise HTTPException(
                 status_code=500,
                 detail=f"Processing {file.filename} failed: {exc}",
@@ -220,6 +284,46 @@ def ask_question(
             status_code=500,
             detail=f"Answer generation failed: {exc}",
         ) from exc
+
+
+def custom_openapi():
+    if app.openapi_schema:
+        return app.openapi_schema
+
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        routes=app.routes,
+    )
+
+    # Use OpenAPI 3.0.3 for Swagger file upload compatibility
+    schema["openapi"] = "3.0.3"
+
+    components = schema.get("components", {}).get("schemas", {})
+
+    for component in components.values():
+        properties = component.get("properties", {})
+
+        for prop in properties.values():
+
+            # Handle multiple file uploads
+            if prop.get("type") == "array":
+                items = prop.get("items", {})
+
+                if items.get("contentMediaType") == "application/octet-stream":
+                    items.pop("contentMediaType", None)
+                    items["format"] = "binary"
+
+            # Handle single file uploads
+            elif prop.get("contentMediaType") == "application/octet-stream":
+                prop.pop("contentMediaType", None)
+                prop["format"] = "binary"
+
+    app.openapi_schema = schema
+    return app.openapi_schema
+
+
+app.openapi = custom_openapi
 
 
 
