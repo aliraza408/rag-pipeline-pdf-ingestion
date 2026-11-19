@@ -22,10 +22,7 @@ router = APIRouter(
     response_model=UserResponse,
     status_code=status.HTTP_201_CREATED
 )
-def register_user(
-    user_data: UserCreate,
-    db: Session = Depends(get_db)
-):
+def register_user(user_data: UserCreate, db: Session = Depends(get_db)):
     existing_user = db.query(User).filter(
         (User.email == user_data.email) #|
         # (User.username == user_data.username)
