@@ -154,6 +154,18 @@ st.markdown(
         color: #9ca3af;
         font-size: .85rem;
     }
+    .st-key-auth_screen_ui {
+            width: min(460px, 94vw);
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+        }
+    # Login and Register buttons
+    # .st-key-auth_screen_ui .stFormSubmitButton button {
+    #     background-color: #2563EB !important;
+    #     color: white;
+    # }
     
     @media (max-width: 900px) {
         .app-title {
@@ -207,159 +219,159 @@ def get_api_error(response, fallback):
     except (ValueError, AttributeError):
         return fallback
 
+with st.container(key="auth_screen_ui"):
+    if not st.session_state.access_token:
 
-if not st.session_state.access_token:
+        st.title("Welcome to PDF Question Answering")
+        st.caption("Login or create an account to continue.")
 
-    st.title("Welcome to PDF Question Answering")
-    st.caption("Login or create an account to continue.")
+        login_tab, register_tab = st.tabs(["Login", "Register"])
 
-    login_tab, register_tab = st.tabs(["Login", "Register"])
+        # ---------- LOGIN ----------
+        with login_tab:
+            with st.form("login_form"):
+                st.subheader("Login to your account")
 
-    # ---------- LOGIN ----------
-    with login_tab:
-        with st.form("login_form"):
-            st.subheader("Login to your account")
+                email = st.text_input(
+                    "Email",
+                    placeholder="Enter your email"
+                )
 
-            email = st.text_input(
-                "Email",
-                placeholder="Enter your email"
-            )
+                password = st.text_input(
+                    "Password",
+                    type="password",
+                    placeholder="Enter your password"
+                )
 
-            password = st.text_input(
-                "Password",
-                type="password",
-                placeholder="Enter your password"
-            )
+                login_clicked = st.form_submit_button(
+                    "Login",
+                    type="primary",
+                    use_container_width=True
+                )
 
-            login_clicked = st.form_submit_button(
-                "Login",
-                type="primary",
-                use_container_width=True
-            )
+            if login_clicked:
+                if not email.strip() or not password:
+                    st.error("Please enter your email and password.")
 
-        if login_clicked:
-            if not email.strip() or not password:
-                st.error("Please enter your email and password.")
+                else:
+                    try:
+                        response = requests.post(
+                            f"{API_BASE_URL}/auth/login",
+                            data={
+                                "username": email.strip(),
+                                "password": password
+                            },
+                            timeout=REQUEST_TIMEOUT
+                        )
 
-            else:
-                try:
-                    response = requests.post(
-                        f"{API_BASE_URL}/auth/login",
-                        data={
-                            "username": email.strip(),
-                            "password": password
-                        },
-                        timeout=REQUEST_TIMEOUT
-                    )
+                        response.raise_for_status()
 
-                    response.raise_for_status()
+                        token = response.json()["access_token"]
 
-                    token = response.json()["access_token"]
+                        user_response = requests.get(
+                            f"{API_BASE_URL}/auth/me",
+                            headers={
+                                "Authorization": f"Bearer {token}"
+                            },
+                            timeout=REQUEST_TIMEOUT
+                        )
 
-                    user_response = requests.get(
-                        f"{API_BASE_URL}/auth/me",
-                        headers={
-                            "Authorization": f"Bearer {token}"
-                        },
-                        timeout=REQUEST_TIMEOUT
-                    )
+                        user_response.raise_for_status()
 
-                    user_response.raise_for_status()
+                        st.session_state.access_token = token
+                        st.session_state.current_user = user_response.json()
 
-                    st.session_state.access_token = token
-                    st.session_state.current_user = user_response.json()
+                        st.success("Login successful!")
+                        st.rerun()
 
-                    st.success("Login successful!")
-                    st.rerun()
+                    except requests.RequestException as exc:
+                        detail = "Login failed. Please try again."
 
-                except requests.RequestException as exc:
-                    detail = "Login failed. Please try again."
+                        if exc.response is not None:
+                            detail = get_api_error(exc.response, detail)
 
-                    if exc.response is not None:
-                        detail = get_api_error(exc.response, detail)
+                        st.error(detail)
 
-                    st.error(detail)
+                    except (ValueError, KeyError):
+                        st.error("Invalid response received from the API.")
 
-                except (ValueError, KeyError):
-                    st.error("Invalid response received from the API.")
+        # ---------- REGISTRATION ----------
+        with register_tab:
+            with st.form("register_form"):
+                st.subheader("Create a new account")
 
-    # ---------- REGISTRATION ----------
-    with register_tab:
-        with st.form("register_form"):
-            st.subheader("Create a new account")
+                username = st.text_input(
+                    "Username",
+                    placeholder="Enter username"
+                )
 
-            username = st.text_input(
-                "Username",
-                placeholder="Enter username"
-            )
+                register_email = st.text_input(
+                    "Email",
+                    placeholder="Enter email"
+                )
 
-            register_email = st.text_input(
-                "Email",
-                placeholder="Enter email"
-            )
+                register_password = st.text_input(
+                    "Password",
+                    type="password",
+                    placeholder="Minimum 8 characters"
+                )
 
-            register_password = st.text_input(
-                "Password",
-                type="password",
-                placeholder="Minimum 8 characters"
-            )
+                confirm_password = st.text_input(
+                    "Confirm Password",
+                    type="password",
+                    placeholder="Confirm your password"
+                )
 
-            confirm_password = st.text_input(
-                "Confirm Password",
-                type="password",
-                placeholder="Confirm your password"
-            )
+                register_clicked = st.form_submit_button(
+                    "Create Account",
+                    type="primary",
+                    use_container_width=True
+                )
 
-            register_clicked = st.form_submit_button(
-                "Create Account",
-                type="primary",
-                use_container_width=True
-            )
+            if register_clicked:
 
-        if register_clicked:
+                if not all([
+                    username.strip(),
+                    register_email.strip(),
+                    register_password,
+                    confirm_password
+                ]):
+                    st.error("Please fill in all fields.")
 
-            if not all([
-                username.strip(),
-                register_email.strip(),
-                register_password,
-                confirm_password
-            ]):
-                st.error("Please fill in all fields.")
+                elif register_password != confirm_password:
+                    st.error("Passwords do not match.")
 
-            elif register_password != confirm_password:
-                st.error("Passwords do not match.")
+                elif len(register_password) < 8:
+                    st.error("Password must contain at least 8 characters.")
 
-            elif len(register_password) < 8:
-                st.error("Password must contain at least 8 characters.")
+                else:
+                    try:
+                        response = requests.post(
+                            f"{API_BASE_URL}/auth/register",
+                            json={
+                                "username": username.strip(),
+                                "email": register_email.strip(),
+                                "password": register_password
+                            },
+                            timeout=REQUEST_TIMEOUT
+                        )
 
-            else:
-                try:
-                    response = requests.post(
-                        f"{API_BASE_URL}/auth/register",
-                        json={
-                            "username": username.strip(),
-                            "email": register_email.strip(),
-                            "password": register_password
-                        },
-                        timeout=REQUEST_TIMEOUT
-                    )
+                        response.raise_for_status()
 
-                    response.raise_for_status()
+                        st.success(
+                            "Account created successfully! "
+                            "Please log in using your credentials."
+                        )
 
-                    st.success(
-                        "Account created successfully! "
-                        "Please log in using your credentials."
-                    )
+                    except requests.RequestException as exc:
+                        detail = "Registration failed. Please try again."
 
-                except requests.RequestException as exc:
-                    detail = "Registration failed. Please try again."
+                        if exc.response is not None:
+                            detail = get_api_error(exc.response, detail)
 
-                    if exc.response is not None:
-                        detail = get_api_error(exc.response, detail)
+                        st.error(detail)
 
-                    st.error(detail)
-
-    st.stop()
+        st.stop()
 
 
 # ---------- AUTHENTICATED USER ----------
