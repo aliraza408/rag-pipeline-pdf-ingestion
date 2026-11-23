@@ -257,14 +257,28 @@ def get_document_chunks(document_id, user_id):
     return chunks
 
 
-def delete_document(document_id):
-    """Delete all chunks belonging to one document."""
+def delete_document(document_id, user_id):
+    """Delete chunks belonging to a specific user's document."""
 
-    collection.delete(
-        where={"document_id": document_id}
+    results = collection.get(
+        where={
+            "$and": [
+                {"document_id": document_id},
+                {"user_id": str(user_id)}
+            ]
+        }
     )
 
-    print(f"Previous records deleted for document: {document_id}")
+    chunk_ids = results.get("ids", [])
+
+    if not chunk_ids:
+        return 0
+
+    collection.delete(ids=chunk_ids)
+
+    print(f"Deleted {len(chunk_ids)} chunks for document: {document_id}")
+
+    return len(chunk_ids)
 
 
 def clear_collection():
