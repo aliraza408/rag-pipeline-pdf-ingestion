@@ -670,19 +670,19 @@ with st.container(key="bottom_composer"):
             question = st.text_input(
                 "Question",
                 placeholder=(
-                    "Ask a question about your PDFs..."
+                    "Ask a question..."
                     if has_processed_documents
-                    else "Upload and process PDFs first..."
+                    else "Ask a question..."
                 ),
                 label_visibility="collapsed",
-                disabled=not has_processed_documents,
+                disabled=False,
             )
         #Ask questiion button
         with arrow_col:
             submitted = st.form_submit_button(
                 "↑",
                 type="primary",
-                disabled=not has_processed_documents,
+                disabled=False,
                 help="Generate answer",
             )
 
@@ -696,11 +696,6 @@ if process_clicked:
         ]
 
         with st.spinner("Processing PDFs is in progress..."):
-            # response = requests.post(
-            #     f"{API_BASE_URL}/process",
-            #     files=files_payload,
-            #     timeout=REQUEST_TIMEOUT,
-            # )
             response = requests.post(
                 f"{API_BASE_URL}/process",
                 files=files_payload,
@@ -754,7 +749,7 @@ if process_clicked:
 
 
 # ---------- QUESTION ANSWERING ----------
-if submitted and question.strip() and has_processed_documents:
+if submitted and question.strip():
     user_question = question.strip()
 
     st.session_state.chat_history.append(
@@ -766,10 +761,6 @@ if submitted and question.strip() and has_processed_documents:
             response = requests.post(
                 f"{API_BASE_URL}/ask",
                 json={
-                    "document_ids": [
-                        doc["document_id"]
-                        for doc in st.session_state.processed_documents
-                    ],
                     "question": user_question,
                     "history": [
                         {
@@ -811,311 +802,3 @@ if submitted and question.strip() and has_processed_documents:
         st.session_state.status = detail
         st.session_state.status_type = "error"
         st.error(detail)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-#Basic stream ui
-# import streamlit as st
-# from ingestion import extract_pdf
-# from chunking import create_recursive_character_chunks
-# from embedding import create_embeddings
-# from chromadb_vector_store import collection, store_embeddings
-# from retrieval_query_embedding import retrieve_chunks
-# from generation import generate_answer
-# from image_processing import extract_images, create_image_chunks
-#
-# st.title("PDF Question Answering")
-# st.write("Upload a PDF and ask questions about its content.")
-#
-# # Upload PDF
-# uploaded_file = st.file_uploader("Upload a PDF", type="pdf")
-#
-#
-# # Process the PDF
-# if uploaded_file is not None:
-#     if st.button("Process the PDF file"):
-#         with st.spinner("Extracting and indexing your PDF..."):
-#
-#             # Extract text and tables
-#             final_text = extract_pdf(uploaded_file)
-#
-#             # Check whether any content was extracted
-#             if not final_text:
-#                 st.error("No content could be extracted from this PDF.")
-#                 st.stop()
-#
-#
-#             # Create text and table chunks
-#             text_table_chunks = create_recursive_character_chunks(final_text)
-#
-#             if not text_table_chunks:
-#                 st.error("No chunks could be created from this PDF.")
-#                 st.stop()
-#
-#
-#             # Extract images and create image chunks
-#             images = extract_images(uploaded_file)
-#             image_chunks = create_image_chunks(images)
-#
-#
-#             # Combine all chunks
-#             all_chunks = text_table_chunks + image_chunks
-#
-#
-#             # Generate embeddings
-#             embeddings = create_embeddings(all_chunks)
-#
-#
-#             # Remove old PDF chunks
-#             old_ids = collection.get()["ids"]
-#             if old_ids:
-#                 collection.delete(ids=old_ids)
-#
-#
-#             # Store chunks and embeddings
-#             store_embeddings(all_chunks, embeddings)
-#
-#
-#             # Save the processed PDF information
-#             st.session_state["indexed_pdf"] = (
-#                 uploaded_file.name,
-#                 uploaded_file.size
-#             )
-#
-#         st.success("PDF processed successfully!")
-#
-#
-# # Enter a question
-# question = st.text_input("Enter your question:")
-#
-#
-# # Style the buttons
-# st.markdown(
-#     """
-#     <style>
-#     .stButton button {
-#         background-color: #008000;
-#         color: white;
-#         border-radius: 5px;
-#     }
-#     .stButton button:hover {
-#         background-color: #009900;
-#         color: white;
-#     }
-#     </style>
-#     """,
-#     unsafe_allow_html=True,
-# )
-#
-#
-# # Generate an answer
-# if st.button("Generate Answer"):
-#
-#     current_pdf = (
-#         (uploaded_file.name, uploaded_file.size)
-#         if uploaded_file is not None else None
-#     )
-#
-#     if not uploaded_file:
-#         st.warning("Please upload a PDF first.")
-#
-#     elif st.session_state.get("indexed_pdf") != current_pdf:
-#         st.warning("Please process the PDF before asking questions.")
-#
-#     elif not question.strip():
-#         st.warning("Please enter a question.")
-#
-#     else:
-#         with st.spinner("Finding information and generating answer..."):
-#
-#             # # Retrieve relevant chunks
-#             # results = retrieve_chunks(question, n_results=20)
-#             #
-#             # # Generate the answer
-#             # answer = generate_answer(question, results)
-#
-#             results = retrieve_chunks(question, n_results=50)
-#
-#             # print("\n--- RETRIEVED CHUNKS ---")
-#             #
-#             # if results and results.get("documents"):
-#             #     for i, document in enumerate(results["documents"][0], start=1):
-#             #         print(f"\nChunk {i}:")
-#             #         print(document)
-#             #         print("-" * 50)
-#
-#             answer = generate_answer(question, results)
-#
-#         st.subheader("Answer")
-#         st.markdown(answer)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# import streamlit as st
-# from ingestion import extract_pdf
-# from chunking import create_recursive_character_chunks
-# from embedding import create_embeddings
-# from chromadb_vector_store import collection, store_embeddings
-# from retrieval_query_embedding import retrieve_chunks
-# from generation import generate_answer
-#
-#
-# st.title("PDF Question Answering")
-# st.write("Upload a PDF and ask questions about its content.")
-#
-# #upload pdf
-# uploaded_file = st.file_uploader("Upload a PDF", type="pdf")
-#
-# #process the pdf
-# if uploaded_file is not None:
-#     if st.button("Process the 'PDF' file"):
-#         with st.spinner("Extracting and indexing your PDF..."):
-#
-#             # extract text and table
-#             final_text = extract_pdf(uploaded_file)
-#
-#
-#             #Incase no extracted text found then is logic stop the chunking
-#             if not final_text or not final_text.strip():
-#                 st.error("No text could be extracted from this PDF.")
-#                 st.stop()
-#
-#             # create chunks
-#             chunks = create_recursive_character_chunks(final_text)
-#             for i, chunk in enumerate(chunks):
-#                 if "Routine vaccination" in chunk:
-#                     print(f"\nChunk No: {i + 1}")
-#                     print(chunk)
-#
-#             # generate embeddings
-#             embeddings = create_embeddings(chunks)
-#
-#             # Remove old PDF chunks
-#             old_ids = collection.get()["ids"]
-#             if old_ids:
-#                 collection.delete(ids=old_ids)
-#
-#             #store chunks and embeddings in chromadb
-#             store_embeddings(chunks, embeddings)
-#
-#             st.session_state["indexed_pdf"] = (
-#                 uploaded_file.name,
-#                 uploaded_file.size
-#             )
-#
-#         st.success("PDF processed successfully!")
-#
-# #Ask a question
-# # question = input("\n\nAsk a question related to your pdf: ")
-# question = st.text_input("Enter your question:")
-#
-#
-# #Retrieve relevant chunks
-# # result = retrieve_chunks(question, n_results=1)
-#
-# st.markdown(
-#     """
-#     <style>
-#     .stButton button {
-#         background-color: #008000;
-#         color: white;
-#         border-radius: 5px;
-#     }
-#     .stButton button:hover {
-#         background-color: #009900;
-#         color: white;
-#     }
-#     </style>
-#     """,
-#     unsafe_allow_html=True,
-# )
-#
-#
-# if st.button("Generate Answer"):
-#
-#     current_pdf =(
-#     (uploaded_file.name, uploaded_file.size)
-#         if uploaded_file is not None else None
-#     )
-#
-#     if not uploaded_file:
-#         st.warning("Please upload a PDF first.")
-#
-#     elif st.session_state.get("indexed_pdf") != current_pdf:
-#         st.warning("Please click 'Process PDF' before asking questions.")
-#
-#     elif not question.strip():
-#         st.warning("Please enter a question.")
-#
-#     else:
-#         with st.spinner("Finding information and generating answer..."):
-#             # result = retrieve_chunks(question, n_results=1)
-#             result = retrieve_chunks(question, n_results=20)
-#
-#             answer = generate_answer(question, result)
-#         st.subheader("Answer")
-#         st.markdown(answer)
-#         # st.write(answer)
-
-
-
-
-
-
-
-    # if question.strip():
-    #     with st.spinner("Finding information and generating answer..."):
-    #         result = retrieve_chunks(question, n_results=1)
-    #         answer = generate_answer(question, result)
-    #     st.subheader("Answer")
-    #     st.write(answer)
-    # else:
-    #     st.warning("Please enter a question.")
-
-#Generate answer
-# answer = generate_answer(question, result)
-# print("\nFinal Answer is:")
-# print(answer)
-
