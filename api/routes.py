@@ -19,15 +19,6 @@ from rag.chromadb_vector_store import (
     restore_document_embeddings,
     update_document_metadata
 )
-#test
-import rag.chromadb_vector_store as chroma_module
-
-print("\n========== FASTAPI CHROMADB DIAGNOSTIC ==========")
-print("Imported module:", chroma_module.__file__)
-print("FastAPI collection:", chroma_module.collection.name)
-print("FastAPI record count:", chroma_module.collection.count())
-print("FastAPI working directory:", os.getcwd())
-print("===============================================\n")
 from rag.generation import generate_answer
 from rag.image_processing import extract_images, create_image_chunks
 
@@ -49,7 +40,6 @@ DOCUMENT_NAMES: dict[str, str] = {}
 
 
 class QuestionRequest(BaseModel):
-    document_ids: list[str]
     question: str
     history: list[dict[str, str]] = Field(default_factory=list)
     n_results: int = 5
@@ -254,26 +244,6 @@ def ask_question(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if not request.document_ids:
-        raise HTTPException(
-            status_code=400,
-            detail="Select at least one PDF."
-        )
-
-    # Verify that all selected documents belong to the current user
-    for document_id in request.document_ids:
-
-        document = db.query(Document).filter(
-            Document.document_id == document_id,
-            Document.user_id == current_user.id
-        ).first()
-
-        if document is None:
-            raise HTTPException(
-                status_code=404,
-                detail="One or more documents were not found or you do not have permission to access them."
-            )
-
     question = request.question.strip()
 
     if not question:
@@ -282,10 +252,27 @@ def ask_question(
             detail="Question cannot be empty."
         )
 
+    # Fetch all documents belonging to the logged-in user
+    documents = db.query(Document).filter(
+        Document.user_id == current_user.id
+    ).all()
+
+    # Get document IDs automatically
+    document_ids = [
+        document.document_id
+        for document in documents
+    ]
+
+    if not document_ids:
+        return {
+            "answer": "You haven't uploaded any documents yet.",
+            "sections": []
+        }
+
     try:
         result = generate_answer(
             question=question,
-            document_ids=request.document_ids,
+            document_ids=document_ids,
             user_id=current_user.id,
             history=request.history,
             n_results=request.n_results,
