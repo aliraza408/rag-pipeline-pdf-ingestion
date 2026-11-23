@@ -17,17 +17,9 @@ CHROMA_DB_PATH = os.path.join(
     "chroma_data"
 )
 
-print("RAG directory:", RAG_DIR)
-print("Project root:", PROJECT_ROOT)
-print("Resolved ChromaDB path:", CHROMA_DB_PATH)
-
 client = chromadb.PersistentClient(
     path=CHROMA_DB_PATH
 )
-#test
-print("API working directory:", os.getcwd())
-print("API ChromaDB path:", CHROMA_DB_PATH)
-
 collection = client.get_or_create_collection(
     name="pdf_huggingface_embeddings_collection"
 )
@@ -284,40 +276,3 @@ def clear_collection():
         collection.delete(ids=record_ids)
 
     print(f"Cleared collection: {collection.name}")
-
-
-# print("\n========== COLLECTION DIAGNOSTIC ==========")
-#
-# print("Module file:", __file__)
-# print("Current working directory:", os.getcwd())
-# print("Resolved ChromaDB path:", CHROMA_DB_PATH)
-#
-# print("Collection name:", collection.name)
-# print("Total records:", collection.count())
-#
-# document_results = collection.get(
-#     where={"document_id": "55c8b96b-2947-574f-850f-47d705cec413"},
-#     include=["metadatas"]
-# )
-#
-# print("Document records:", len(document_results["ids"]))
-# print("Document IDs:", document_results["ids"])
-#
-# print("===========================================\n")
-print("\n========== FINAL DATABASE CHECK ==========")
-
-print("Actual database path:", CHROMA_DB_PATH)
-print("Collection name:", collection.name)
-print("Total records:", collection.count())
-
-document_id = "55c8b96b-2947-574f-850f-47d705cec413"
-
-results = collection.get(
-    where={"document_id": document_id},
-    include=["metadatas"]
-)
-
-print("New PDF records:", len(results["ids"]))
-print("New PDF chunk IDs:", results["ids"])
-
-print("==========================================")
