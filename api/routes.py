@@ -17,7 +17,8 @@ from rag.chromadb_vector_store import (
     get_document_chunks,
     backup_document_embeddings,
     restore_document_embeddings,
-    update_document_metadata
+    update_document_metadata,
+    delete_document
 )
 from rag.generation import generate_answer
 from rag.image_processing import extract_images, create_image_chunks
@@ -556,6 +557,129 @@ async def update_document(
             status_code=500,
             detail=f"Document processing failed: {exc}"
         ) from exc
+
+
+@app.delete("/admin/documents/{document_id}")
+async def delete_document_endpoint(
+    document_id: str,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    # Find the document in PostgreSQL
+    existing_document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if existing_document is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found."
+        )
+
+
+    # Get the original document owner
+    target_user_id = existing_document.user_id
+
+    # Preserve filename before deleting the database record
+    target_filename = existing_document.filename
+
+    print("Document ID:", document_id)
+    print("Original document owner:", target_user_id)
+    print("Admin performing deletion:", current_user.id)
+
+
+    # Step 3: Back up existing ChromaDB data
+    backup = backup_document_embeddings(
+        document_id=document_id,
+        user_id=target_user_id
+    )
+
+    print("ChromaDB backup completed.")
+    print("Backed-up chunks:", len(backup.get("ids", [])))
+
+
+    # Step 4: Delete document chunks from ChromaDB
+    chromadb_delete_started = False
+
+    try:
+        # Set this before deletion because deletion could partially succeed
+        chromadb_delete_started = True
+
+        deleted_chunks = delete_document(
+            document_id=document_id,
+            user_id=target_user_id
+        )
+
+        print("Deleted ChromaDB chunks:", deleted_chunks)
+
+    except Exception as e:
+        # Restore original ChromaDB data if deletion fails
+        if chromadb_delete_started and backup and backup.get("ids"):
+            try:
+                restore_document_embeddings(
+                    document_id=document_id,
+                    user_id=target_user_id,
+                    backup=backup
+                )
+                print("ChromaDB data restored successfully.")
+
+            except Exception as restore_error:
+                print("CRITICAL: ChromaDB restoration failed!")
+                print("Original error:", str(e))
+                print("Restore error:", str(restore_error))
+
+        raise HTTPException(
+            status_code=500,
+            detail="ChromaDB deletion failed. Restoration was attempted."
+        )
+
+
+    # Step 5: Delete document record from PostgreSQL
+    try:
+        db.delete(existing_document)
+        db.commit()
+
+        print("Document deleted successfully from PostgreSQL.")
+
+    except Exception as e:
+        # Roll back PostgreSQL transaction
+        db.rollback()
+
+        # Restore ChromaDB data if PostgreSQL deletion fails
+        if backup and backup.get("ids"):
+            try:
+                restore_document_embeddings(
+                    document_id=document_id,
+                    user_id=target_user_id,
+                    backup=backup
+                )
+                print("ChromaDB data restored successfully.")
+
+            except Exception as restore_error:
+                print("CRITICAL: ChromaDB restoration failed!")
+                print("Original error:", str(e))
+                print("Restore error:", str(restore_error))
+
+        raise HTTPException(
+            status_code=500,
+            detail="PostgreSQL deletion failed. Rollback and ChromaDB restoration were attempted."
+        )
+
+
+    # Step 6: Clear document data from application caches
+    DOCUMENT_CHUNKS.pop(document_id, None)
+    DOCUMENT_NAMES.pop(document_id, None)
+
+    print("Document removed from application caches.")
+
+
+    # Step 7: Return successful deletion response
+    return {
+        "message": "Document deleted successfully.",
+        "document_id": document_id,
+        "filename": target_filename,
+        "deleted_chunks": deleted_chunks
+    }
 
 
 @app.get("/admin/test")
