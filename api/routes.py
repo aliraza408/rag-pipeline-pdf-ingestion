@@ -3,6 +3,7 @@ import uuid
 from typing import Any
 import traceback
 import hashlib
+import os
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, Depends
 from fastapi.openapi.utils import get_openapi
@@ -11,12 +12,27 @@ from pydantic import BaseModel, Field
 from rag.ingestion import extract_pdf
 from rag.chunking import create_recursive_character_chunks
 from rag.embedding import create_embeddings
-from rag.chromadb_vector_store import replace_document_embeddings, get_document_chunks
+from rag.chromadb_vector_store import (
+    replace_document_embeddings,
+    get_document_chunks,
+    backup_document_embeddings,
+    restore_document_embeddings,
+    update_document_metadata
+)
+#test
+import rag.chromadb_vector_store as chroma_module
+
+print("\n========== FASTAPI CHROMADB DIAGNOSTIC ==========")
+print("Imported module:", chroma_module.__file__)
+print("FastAPI collection:", chroma_module.collection.name)
+print("FastAPI record count:", chroma_module.collection.count())
+print("FastAPI working directory:", os.getcwd())
+print("===============================================\n")
 from rag.generation import generate_answer
 from rag.image_processing import extract_images, create_image_chunks
 
 from auth.routes import router as auth_router
-from auth.dependencies import get_current_user
+from auth.dependencies import get_current_user, require_admin
 
 from database.models import User, Document
 from database.connection import get_db
@@ -148,7 +164,8 @@ async def process_documents(
             replace_document_embeddings(
                 document_id=document_id,
                 chunks=chunks,
-                embeddings=embeddings
+                embeddings=embeddings,
+                user_id=current_user.id
             )
 
             # Create a new document record in PostgreSQL
@@ -288,251 +305,311 @@ def ask_question(
         ) from exc
 
 
+@app.put("/admin/documents/{document_id}")
+async def update_document(
+    document_id: str,
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    # Find the existing document
+    existing_document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if existing_document is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found."
+        )
+
+    # Validate uploaded file
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only PDF files are allowed."
+        )
+
+    # Read PDF content
+    pdf_bytes = await file.read()
+    # print("Uploaded filename:", file.filename)
+    # print("Uploaded file size:", len(pdf_bytes))
+    # print("Uploaded bytes:", repr(pdf_bytes))
+
+    if not pdf_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded PDF is empty."
+        )
+
+    # Calculate SHA-256 hash of uploaded PDF
+    new_hash = hashlib.sha256(pdf_bytes).hexdigest()
+    print("Uploaded PDF hash:", new_hash)
+
+    # Determine document ID and original ownership
+
+    # Always preserve the existing document ID and owner
+    target_document_id = existing_document.document_id
+    target_user_id = existing_document.user_id
+
+    # Check whether the PDF content has changed
+    if new_hash == existing_document.document_hash:
+        if file.filename == existing_document.filename:
+            return {
+                "message": "Document content is unchanged. No update required.",
+                "document_id": existing_document.document_id,
+                "version": existing_document.version
+            }
+
+        # Only the filename has changed
+        metadata_backup = None
+        chromadb_metadata_updated = False
+
+        try:
+            # Backup existing ChromaDB chunks
+            metadata_backup = backup_document_embeddings(
+                document_id=target_document_id,
+                user_id=target_user_id
+            )
+
+            if not metadata_backup or not metadata_backup.get("ids"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Document chunks not found in ChromaDB."
+                )
+
+            # Update filename in ChromaDB metadata
+            chromadb_metadata_updated = True
+
+            update_document_metadata(
+                document_id=target_document_id,
+                user_id=target_user_id,
+                filename=file.filename
+            )
+
+            # Update filename in PostgreSQL
+            existing_document.filename = file.filename
+
+            db.commit()
+            db.refresh(existing_document)
+
+            return {
+                "message": "Document filename updated successfully.",
+                "document_id": existing_document.document_id,
+                "filename": existing_document.filename,
+                "version": existing_document.version
+            }
+
+        except Exception as e:
+            db.rollback()
+
+            if chromadb_metadata_updated and metadata_backup:
+                try:
+                    restore_document_embeddings(
+                        document_id=target_document_id,
+                        user_id=target_user_id,
+                        backup=metadata_backup
+                    )
+                except Exception as restore_error:
+                    print("CRITICAL: Filename metadata restoration failed!")
+                    print("Original error:", str(e))
+                    print("Restore error:", str(restore_error))
+
+            if isinstance(e, HTTPException):
+                raise
+
+            raise HTTPException(
+                status_code=500,
+                detail=f"Filename update failed: {str(e)}"
+            )
+
+    print("Existing document update required.")
+    print("Target document ID:", target_document_id)
+    print("Original document owner:", target_user_id)
+    print("New filename:", file.filename)
+
+    # print("Target document ID:", target_document_id)
+    # print("Target owner ID:", target_user_id)
+    # print("Is new document:", is_new_document)
 
 
+    # Prepare PDF for ingestion
+    pdf_file = io.BytesIO(pdf_bytes)
+    pdf_file.name = file.filename
+
+    # Extract PDF content
+    try:
+        elements = extract_pdf(pdf_file)
+
+        if not elements:
+            raise ValueError("No content could be extracted from the PDF.")
+
+        print("PDF elements extracted:", len(elements))
 
 
+        # Create text chunks
+        text_chunks = create_recursive_character_chunks(elements)
+
+        if not text_chunks:
+            raise ValueError("No chunks could be created from the PDF.")
+
+        # Extract images
+        pdf_file.seek(0)
+        images = extract_images(pdf_file, target_document_id)
+
+        # Create image chunks
+        image_chunks = create_image_chunks(images)
+
+        # Combine text and image chunks
+        chunks = text_chunks + image_chunks
 
 
+        # Add document-level metadata and unique chunk IDs
+        for index, chunk in enumerate(chunks):
+            chunk["chunk_id"] = f"{target_document_id}_{index}"
+
+            metadata = chunk.setdefault("metadata", {})
+            metadata["document_id"] = target_document_id
+            metadata["filename"] = file.filename
+            metadata["document_hash"] = new_hash
+            metadata["user_id"] = str(target_user_id)
+
+        # Generate embeddings
+        embeddings = create_embeddings(chunks)
+        print("Total embeddings generated:", len(embeddings))
 
 
+        print("Text chunks:", len(text_chunks))
+        print("Image chunks:", len(image_chunks))
+        print("Total chunks:", len(chunks))
+
+        # Step 1: Create a backup of the existing ChromaDB chunks
+        backup = backup_document_embeddings(
+            document_id=target_document_id,
+            user_id=target_user_id
+        )
+
+        # Ensure the original document chunks exist before updating
+        if not backup or not backup.get("ids"):
+            raise HTTPException(
+                status_code=409,
+                detail="Existing document chunks were not found in ChromaDB. Update cancelled."
+            )
+
+        # Step 2: Track whether a ChromaDB replacement has started
+        # Set this before calling replace_document_embeddings because
+        # that function could fail after partially modifying ChromaDB.
+        chromadb_update_started = False
+
+        try:
+
+            # Step 3: Replace the existing ChromaDB embeddings
+            chromadb_update_started = True
+
+            replace_document_embeddings(
+                document_id=target_document_id,
+                chunks=chunks,
+                embeddings=embeddings,
+                user_id=target_user_id
+            )
+
+            # Step 4: Update PostgreSQL document information
+            existing_document.filename = file.filename
+            existing_document.document_hash = new_hash
+            existing_document.total_chunks = len(chunks)
+            existing_document.version += 1
+
+            # Step 5: Commit PostgreSQL changes
+            db.commit()
+            db.refresh(existing_document)
+
+            return {
+                "message": "Document updated successfully.",
+                "document_id": existing_document.document_id,
+                "filename": existing_document.filename,
+                "total_chunks": existing_document.total_chunks,
+                "version": existing_document.version
+            }
 
 
+        except Exception as e:
+
+            # Step 6: Roll back PostgreSQL changes
+            db.rollback()
+
+            # Step 7: Restore original ChromaDB data if replacement started
+            if chromadb_update_started:
+
+                try:
+                    restore_document_embeddings(
+                        document_id=target_document_id,
+                        user_id=target_user_id,
+                        backup=backup
+                    )
+
+                except Exception as restore_error:
+                    print("CRITICAL: ChromaDB restoration failed!")
+                    print("Original error:", str(e))
+                    print("Restore error:", str(restore_error))
+
+            # Step 8: Return the error
+            if isinstance(e, HTTPException):
+                raise e
+
+            raise HTTPException(
+                status_code=500,
+                detail="Document update failed. PostgreSQL rollback was attempted and ChromaDB restoration was attempted."
+            )
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Document processing failed: {exc}"
+        ) from exc
 
 
+@app.get("/admin/test")
+def admin_test(
+    current_user: User = Depends(require_admin)
+):
+    return {
+        "message": "Admin access granted.",
+        "username": current_user.username,
+        "role": current_user.role
+    }
 
 
+def custom_openapi():
+    if app.openapi_schema:
+        return app.openapi_schema
+
+    openapi_schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        routes=app.routes,
+    )
+
+    schemas = openapi_schema.get("components", {}).get("schemas", {})
+
+    for schema in schemas.values():
+        properties = schema.get("properties", {})
+
+        for prop in properties.values():
+
+            # Handle a single uploaded file
+            if prop.get("contentMediaType") == "application/octet-stream":
+                prop["format"] = "binary"
+
+            # Handle multiple uploaded files
+            items = prop.get("items", {})
+            if items.get("contentMediaType") == "application/octet-stream":
+                items["format"] = "binary"
+
+    app.openapi_schema = openapi_schema
+    return app.openapi_schema
 
 
-
-
-
-
-# import hashlib
-# import io
-# import os
-# from typing import Any
-# from fastapi import FastAPI, File, HTTPException, UploadFile
-# from pydantic import BaseModel, Field
-# from google import genai
-#
-# from ingestion import extract_pdf
-# from chunking import create_recursive_character_chunks
-# from embedding import create_embeddings
-# from chromadb_vector_store import collection, store_embeddings
-# from retrieval_query_embedding import retrieve_chunks
-# from generation import generate_answer
-# from image_processing import extract_images, create_image_chunks
-#
-#
-# app = FastAPI(title="PDF RAG API", version="1.0.0")
-#
-# # Keep processed chunk details available to the UI during this API process.
-# # For a production/multi-user app, replace this in-memory cache with persistent
-# # document-level storage keyed by document_id.
-# DOCUMENT_CHUNKS: dict[str, list[dict[str, Any]]] = {}
-# DOCUMENT_NAMES: dict[str, str] = {}
-#
-#
-# class QuestionRequest(BaseModel):
-#     document_id: str
-#     question: str
-#     history: list[dict[str, str]] = Field(default_factory=list)
-#     n_results: int = 50
-#
-#
-# @app.get("/health")
-# def health():
-#     return {"status": "ok"}
-#
-# @app.post("/process")
-# async def process_document(file: UploadFile = File(...)):
-#     if not file.filename or not file.filename.lower().endswith(".pdf"):
-#         raise HTTPException(status_code=400, detail="Please upload a PDF file.")
-#
-#     pdf_bytes = await file.read()
-#     if not pdf_bytes:
-#         raise HTTPException(status_code=400, detail="The uploaded PDF is empty.")
-#
-#     document_id = hashlib.sha256(pdf_bytes).hexdigest()[:20]
-#     pdf_file = io.BytesIO(pdf_bytes)
-#     pdf_file.name = file.filename
-#
-#     try:
-#         elements = extract_pdf(pdf_file)
-#
-#         # TEMPORARY DEBUG: inspect extracted elements on pages 2 and 3
-#         for element in elements:
-#             if element.get("page_number") in (2, 3):
-#                 print(
-#                     "\nType:", element.get("content_type"),
-#                     "| Table ID:", element.get("table_id"),
-#                     "| Page:", element.get("page_number"),
-#                     "| Text:", element.get("text", "")[:250],
-#                     "| Rows:", str(element.get("rows", ""))[:500]
-#                 )
-#
-#         if not elements:
-#             raise ValueError("No content could be extracted from the PDF.")
-#
-#         text_chunks = create_recursive_character_chunks(elements)
-#
-#         #debug code
-#         # TEMPORARY DEBUG: inspect chunks created from Table 2
-#         for chunk in text_chunks:
-#             metadata = chunk.get("metadata", {})
-#             content = str(chunk.get("content", ""))
-#
-#             if metadata.get("table_id") == "table_0003" or "Hepatitis B" in content:
-#                 print(
-#                     "\nChunk ID:", chunk.get("chunk_id"),
-#                     "| Type:", metadata.get("content_type"),
-#                     "| Table ID:", metadata.get("table_id"),
-#                     "| Page:", metadata.get("page_number"),
-#                     "| Content:", content[:1000]
-#                 )
-#
-#
-#         if not text_chunks:
-#             raise ValueError("No chunks could be created from the PDF.")
-#
-#         pdf_file.seek(0)
-#         images = extract_images(pdf_file)
-#         image_chunks = create_image_chunks(images)
-#         chunks = text_chunks + image_chunks
-#
-#         embeddings = create_embeddings(chunks)
-#
-#         # Preserve the current app's single-active-document behavior.
-#         existing_ids = collection.get()["ids"]
-#         if existing_ids:
-#             collection.delete(ids=existing_ids)
-#
-#         print("Chunks being stored:", len(chunks))
-#         print("Embeddings created:", len(embeddings))
-#
-#         store_embeddings(chunks, embeddings)
-#
-#         print("ChromaDB record count:", collection.count())
-#
-#         DOCUMENT_CHUNKS[document_id] = chunks
-#         DOCUMENT_NAMES[document_id] = file.filename
-#
-#         return {
-#             "document_id": document_id,
-#             "filename": file.filename,
-#             "chunk_count": len(chunks),
-#             "chunks": chunks,
-#             "message": "PDF processed successfully."
-#         }
-#     except Exception as exc:
-#         raise HTTPException(status_code=500, detail=f"PDF processing failed: {exc}") from exc
-#
-#
-#
-# @app.get("/chunks/{document_id}")
-# def get_chunks(document_id: str):
-#     chunks = DOCUMENT_CHUNKS.get(document_id)
-#     if chunks is None:
-#         raise HTTPException(
-#             status_code=404,
-#             detail="Chunk data was not found. Process the PDF again or restart the API."
-#         )
-#     return {
-#         "document_id": document_id,
-#         "filename": DOCUMENT_NAMES.get(document_id, ""),
-#         "chunk_count": len(chunks),
-#         "chunks": chunks
-#     }
-#
-#
-# @app.post("/ask")
-# def ask_question(request: QuestionRequest):
-#     if request.document_id not in DOCUMENT_CHUNKS:
-#         raise HTTPException(
-#             status_code=404,
-#             detail="This document is not available in the API session. Please process it again."
-#         )
-#
-#     question = request.question.strip()
-#     if not question:
-#         raise HTTPException(status_code=400, detail="Question cannot be empty.")
-#
-#     try:
-#         answer = generate_answer(
-#             question=question,
-#             history=request.history,
-#         )
-#         return {"answer": answer}
-#
-#     except Exception as exc:
-#         raise HTTPException(
-#             status_code=500,
-#             detail=f"Answer generation failed: {exc}"
-#         ) from exc
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# @app.post("/process")
-# async def process_document(file: UploadFile = File(...)):
-#     if not file.filename or not file.filename.lower().endswith(".pdf"):
-#         raise HTTPException(status_code=400, detail="Please upload a PDF file.")
-#
-#     pdf_bytes = await file.read()
-#     if not pdf_bytes:
-#         raise HTTPException(status_code=400, detail="The uploaded PDF is empty.")
-#
-#     document_id = hashlib.sha256(pdf_bytes).hexdigest()[:20]
-#     pdf_file = io.BytesIO(pdf_bytes)
-#     pdf_file.name = file.filename
-#
-#     try:
-#         elements = extract_pdf(pdf_file)
-#         if not elements:
-#             raise ValueError("No content could be extracted from the PDF.")
-#
-#         text_chunks = create_recursive_character_chunks(elements)
-#         if not text_chunks:
-#             raise ValueError("No chunks could be created from the PDF.")
-#
-#         pdf_file.seek(0)
-#         images = extract_images(pdf_file)
-#         image_chunks = create_image_chunks(images)
-#         chunks = text_chunks + image_chunks
-#
-#         embeddings = create_embeddings(chunks)
-#
-#         # Preserve the current app's single-active-document behavior.
-#         existing_ids = collection.get()["ids"]
-#         if existing_ids:
-#             collection.delete(ids=existing_ids)
-#
-#         store_embeddings(chunks, embeddings)
-#
-#         DOCUMENT_CHUNKS[document_id] = chunks
-#         DOCUMENT_NAMES[document_id] = file.filename
-#
-#         return {
-#             "document_id": document_id,
-#             "filename": file.filename,
-#             "chunk_count": len(chunks),
-#             "chunks": chunks,
-#             "message": "PDF processed successfully."
-#         }
-#     except Exception as exc:
-#         raise HTTPException(status_code=500, detail=f"PDF processing failed: {exc}") from exc
+app.openapi = custom_openapi
