@@ -158,7 +158,7 @@ def generate_single_answer(question, document_ids, user_id, n_results=5):
     if not documents:
         return {
             "question": question,
-            "answer": "I couldn't find relevant information in the selected PDFs.",
+            "answer": "I couldn't find relevant information in your uploaded documents.",
             "sources": []
         }
 
@@ -177,34 +177,71 @@ def generate_single_answer(question, document_ids, user_id, n_results=5):
         })
 
     context = "\n\n".join(
-        f"[{chunk['evidence_id']}]\n{chunk['text']}"
+        f"[{chunk['evidence_id']}]\n"
+        f"Source: {chunk['metadata'].get('filename') or chunk['metadata'].get('source') or 'Unknown'}\n"
+        f"Page: {chunk['metadata'].get('page_number') or 'Unknown'}\n"
+        f"Content type: {chunk['metadata'].get('content_type') or 'Unknown'}\n"
+        f"Excerpt:\n{chunk['text']}"
         for chunk in chunks
     )
 
     prompt = f"""
-        Answer ONLY the following question using the supplied PDF excerpts.
-        
+        Answer the user's question using ONLY the supplied PDF excerpts.
+
         Instructions:
-        - Provide a clear, readable and well-structured answer.
-        - Use numbered steps or bullet points when appropriate.
-        - Do not answer any other question.
-        - Do not use information outside the supplied excerpts.
-        - Do not invent facts or citations.
-        
+
+        1. Provide a clear, readable, and well-structured answer.
+
+        2. Compare information across all relevant PDF excerpts.
+
+        3. If multiple documents contain the same information:
+           - Combine the identical information into one answer.
+           - Mention all relevant source filenames and page numbers.
+
+        4. If documents contain conflicting information:
+           - Present each different claim separately.
+           - Clearly identify the filename and page number supporting each claim.
+           - Explain that the documents contain conflicting information.
+           - Do not arbitrarily select one answer over another.
+
+        5. Do not assume that the newest document, filename,
+           or highest version is automatically correct.
+           Only identify a document as newer or more recent
+           if the supplied excerpts explicitly establish this.
+
+        6. Do not invent facts, dates, document names, or citations.
+
+        7. Do not use information outside the supplied excerpts.
+
+        8. If the excerpts do not contain enough information,
+           clearly explain what cannot be verified.
+
+        9. Use numbered steps or bullet points when appropriate.
+
+        10. Do not answer unrelated questions.
+
+        SOURCE ATTRIBUTION:
+        - Every factual claim must be supported by relevant evidence.
+        - Include source filenames and page numbers in the answer.
+        - Use only the source information provided in the excerpts.
+
         Return valid JSON with exactly these keys:
-        - "answer": the answer to the question.
-        - "evidence_ids": a list of excerpt IDs that directly support the answer.
-        
-        Use only the excerpt IDs provided.
-        If the excerpts do not contain enough information, explain this
-        and return an empty evidence_ids list.
-        
+        - "answer": the complete answer with source references.
+        - "evidence_ids": a list of excerpt IDs that support the answer.
+
+        Use only the evidence IDs provided.
+        Include all relevant evidence IDs, including sources
+        that support identical information.
+
+        If no excerpt supports an answer, return an empty
+        evidence_ids list.
+
         Question:
         {question}
-        
+
         PDF excerpts:
         {context}
-        """
+    """
 
     try:
         result = parse_json_response(llm.invoke(prompt))
@@ -250,16 +287,10 @@ def generate_answer(question, document_ids, user_id, history=None, n_results=5):
     and return individual answers with their own sources.
     """
 
-    if not document_ids:
-        return {
-            "answer": "Please select at least one PDF.",
-            "sections": []
-        }
-
-    # Step 1: Decompose the user's question.
+    # Step 1: Decompose the user's question
     questions = decompose_question(question, history)
 
-    # Step 2: Process each question independently.
+    # Step 2: Process each question independently
     sections = []
 
     for sub_question in questions:
@@ -272,13 +303,13 @@ def generate_answer(question, document_ids, user_id, history=None, n_results=5):
 
         sections.append(section)
 
-    # Step 3: Combine answer text for API compatibility.
+    # Step 3: Combine answer text
     combined_answer = "\n\n".join(
         section["answer"]
         for section in sections
     )
 
-    # Keep sources separate inside their respective sections.
+    # Step 4: Return answer and sources
     return {
         "answer": combined_answer,
         "sections": sections
