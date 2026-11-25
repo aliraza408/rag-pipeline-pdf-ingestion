@@ -29,6 +29,7 @@ from auth.dependencies import get_current_user, require_admin
 from database.models import User, Document
 from database.connection import get_db
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 
 from datetime import datetime, timezone
 
@@ -237,7 +238,77 @@ def get_chunks(
     }
 
 
+#Endpoint that retrieves documents belonging only to the authenticated user
+@app.get("/documents/me")
+def get_my_documents(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    documents = db.query(Document).filter(
+        Document.user_id == current_user.id
+    ).order_by(Document.uploaded_at.desc()).all()
 
+    return {
+        "total_documents": len(documents),
+        "documents": [
+            {
+                "document_id": document.document_id,
+                "filename": document.filename,
+                "user_id": document.user_id,
+                "total_chunks": document.total_chunks,
+                "version": document.version,
+                "uploaded_at": document.uploaded_at,
+                "updated_at": document.updated_at
+            }
+            for document in documents
+        ]
+    }
+
+
+# Admin endpoint: Retrieve all documents from all users
+@app.get("/admin/documents")
+def get_all_documents(
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    # Calculate summary metrics
+    total_users = db.query(User).filter(
+        User.role == "user"
+    ).count()
+
+    total_documents = db.query(Document).count()
+
+    total_chunks = db.query(
+        func.coalesce(func.sum(Document.total_chunks), 0)
+    ).scalar()
+
+    # Retrieve all documents with their owners
+    documents = (
+        db.query(Document, User)
+        .join(User, Document.user_id == User.id)
+        .order_by(Document.uploaded_at.desc())
+        .all()
+    )
+
+    return {
+        "total_users": total_users,
+        "total_documents": total_documents,
+        "total_chunks": total_chunks,
+        "documents": [
+            {
+                "document_id": document.document_id,
+                "filename": document.filename,
+                "user_id": document.user_id,
+                "username": user.username,
+                "email": user.email,
+                "total_chunks": document.total_chunks,
+                "version": document.version,
+                "uploaded_at": document.uploaded_at,
+                "updated_at": document.updated_at
+            }
+            for document, user in documents
+        ]
+    }
 
 @app.post("/ask")
 def ask_question(
