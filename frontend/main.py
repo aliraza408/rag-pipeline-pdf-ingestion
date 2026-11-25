@@ -4,6 +4,8 @@ import os
 import requests
 import streamlit as st
 
+from datetime import datetime
+
 
 # ---------- CONFIG ----------
 st.set_page_config(
@@ -167,6 +169,60 @@ st.markdown(
     #     color: white;
     # }
     
+    /* Radio widget full width */
+    section[data-testid="stSidebar"] div[data-testid="stRadio"] {
+        width: 100% !important;
+    }
+    
+    /* Radio group full width */
+    section[data-testid="stSidebar"] div[role="radiogroup"] {
+        width: 100% !important;
+        display: flex !important;
+        flex-direction: column !important;
+        align-items: stretch !important;
+        gap: 5px !important;
+    }
+    
+    /* Target actual radio option labels */
+    section[data-testid="stSidebar"] div[data-testid="stRadio"] label {
+        display: flex !important;
+        width: 100% !important;
+        max-width: 100% !important;
+        min-width: 100% !important;
+        flex: 1 1 100% !important;
+        box-sizing: border-box !important;
+        border-radius: 8px !important;
+        padding: 10px 12px !important;
+        border: 1px solid transparent !important;
+        background-color: transparent !important;
+        transition: background-color 0.2s ease;
+    }
+    
+    /* Active option background */
+    section[data-testid="stSidebar"] div[data-testid="stRadio"] label:has(input:checked) {
+        background-color: #34343b !important;
+        border-color: #34343b !important;
+    }
+    
+    /* Active option text */
+    section[data-testid="stSidebar"] div[data-testid="stRadio"] label:has(input:checked) p {
+        color: white !important;
+        font-weight: 600 !important;
+    }
+    
+    /* Hide radio circles */
+    section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-child {
+        display: none !important;
+    }
+    
+    /* Hover effect */
+    section[data-testid="stSidebar"] div[data-testid="stRadio"] label:hover {
+        background-color: #34343b !important;
+    }
+    section[data-testid="stSidebar"] div[data-testid="stRadio"] > label {
+    display: none !important;
+    }
+    
     @media (max-width: 900px) {
         .app-title {
             font-size: 1.8rem;
@@ -209,6 +265,33 @@ def get_auth_headers():
             f"Bearer {st.session_state.access_token}"
         )
     }
+
+
+#Sends a GET request to backend and returns the document listing response from PostgreSQL through API
+#Function only fetches data; it doesn't change existing document processing or chat functionality
+def fetch_my_documents():
+    response = requests.get(
+        f"{API_BASE_URL}/documents/me",
+        headers=get_auth_headers(),
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    return response.json()
+
+
+#Retrieves the extracted content of one selected document
+def fetch_document_chunks(document_id):
+    response = requests.get(
+        f"{API_BASE_URL}/chunks/{document_id}",
+        headers=get_auth_headers(),
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    return response.json()
 
 
 # ---------- AUTHENTICATION UI ----------
@@ -374,6 +457,7 @@ with st.container(key="auth_screen_ui"):
         st.stop()
 
 
+
 # ---------- AUTHENTICATED USER ----------
 
 current_user = st.session_state.current_user
@@ -382,6 +466,21 @@ with st.sidebar:
     st.write(f"**Logged in as:** {current_user['username']}")
     st.caption(current_user["email"])
     st.caption(f"Role: {current_user['role']}")
+
+    st.divider()
+
+    selected_page = st.radio(
+        "Navigation",
+        [
+            "PDF Question Answering",
+            "My Documents"
+        ],
+        key="selected_page",
+        label_visibility="collapsed",
+        width="stretch"
+    )
+
+    st.divider()
 
     if st.button("Logout", use_container_width=True):
         st.session_state.access_token = None
@@ -393,412 +492,594 @@ with st.sidebar:
 
         st.rerun()
 
+def render_chunk_inspector(chunks=None):
+        if chunks is None:
+            chunks = st.session_state.chunks
 
-
-
-# ---------- HEADER ----------
-st.markdown(
-    '<div class="app-title">PDF Question Answering</div>',
-    unsafe_allow_html=True,
-)
-
-if not has_processed_documents and not st.session_state.chat_history:
-    st.markdown(
-        '<div class="app-subtitle">Upload PDFs and ask questions about their content.</div>',
-        unsafe_allow_html=True,
-    )
-
-
-# ---------- CHAT RENDERING ----------
-def render_chat_history():
-    if not st.session_state.chat_history:
+        st.subheader("Chunk Inspector")
         st.markdown(
-            '<div class="panel-subtitle">Your conversation will appear here after you ask a question.</div>',
+            '<div class="panel-subtitle">Inspect extracted content and metadata stored for each chunk.</div>',
             unsafe_allow_html=True,
         )
-        return
 
-    for message_index, message in enumerate(st.session_state.chat_history):
-        if message["role"] == "user":
-            _, user_col = st.columns([1, 3])
-            with user_col:
-                safe_message = html.escape(message["content"])
-                st.markdown(
-                    f"""
-                    <div style="text-align:right;margin:8px 0 14px;">
-                        <span style="
-                            display:inline-block;
-                            background:#2f65a7;
-                            color:white;
-                            padding:10px 16px;
-                            border-radius:18px;
-                            max-width:100%;
-                            overflow-wrap:anywhere;
-                        ">{safe_message}</span>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-        else:
-            with st.container():
-                sections = message.get("sections", [])
+        if not chunks:
+            st.info(
+                "The API did not return chunk data. Update /process to return chunks "
+                "or add an endpoint to fetch them."
+            )
+            return
 
-                if sections:
-                    for section_index, section in enumerate(sections):
+        text_count = sum(
+            chunk.get("metadata", {}).get("content_type") == "text"
+            for chunk in chunks
+        )
+        table_count = sum(
+            chunk.get("metadata", {}).get("content_type") == "table"
+            for chunk in chunks
+        )
+        image_count = sum(
+            chunk.get("metadata", {}).get("content_type") == "image"
+            for chunk in chunks
+        )
 
-                        # Display the individual question.
-                        st.markdown(f"**{section['question']}**")
+        metrics = st.columns(3)
+        metrics[0].metric("Total chunks", len(chunks))
+        metrics[1].metric("Text / tables", f"{text_count} / {table_count}")
+        metrics[2].metric("Images", image_count)
 
-                        # Display its answer.
-                        st.markdown(section["answer"])
+        filter_col, type_col = st.columns([1, 1])
 
-                        # Display sources belonging to this answer only.
-                        sources = section.get("sources", [])
+        with filter_col:
+            query = st.text_input(
+                "Search chunks",
+                placeholder="Search chunk content or metadata",
+                key="chunk_search",
+            ).strip().lower()
 
-                        if sources:
-                            # answer generation source expander
-                            with st.container(key=f"source_expander_{message_index}_{section_index}"):
-                                with st.expander(
-                                        f"Sources ({len(sources)})",
-                                        expanded=False
-                                ):
-                                    for index, source in enumerate(sources, start=1):
+        with type_col:
+            selected_type = st.selectbox(
+                "Content type",
+                ["All", "text", "table", "image"],
+                key="chunk_type",
+            )
 
-                                        st.markdown(f"**Source {index}**")
+        filtered_chunks = []
 
-                                        st.caption(
-                                            f"ID: {source.get('id') or 'N/A'}"
-                                        )
+        for chunk in chunks:
+            metadata = chunk.get("metadata", {})
+            content = str(chunk.get("content", ""))
+            searchable = (
+                    str(chunk.get("chunk_id", ""))
+                    + " "
+                    + content
+                    + " "
+                    + str(metadata)
+            ).lower()
 
-                                        st.caption(
-                                            f"Filename: {source.get('filename') or 'N/A'}"
-                                        )
+            if query and query not in searchable:
+                continue
 
-                                        st.caption(
-                                            f"Page number: {source.get('page_number') or 'N/A'}"
-                                        )
+            if (
+                    selected_type != "All"
+                    and metadata.get("content_type") != selected_type
+            ):
+                continue
 
-                                        st.caption(
-                                            f"Content type: {source.get('content_type') or 'N/A'}"
-                                        )
+            filtered_chunks.append(chunk)
 
-                                        if source.get("table_id") is not None:
-                                            st.caption(
-                                                f"Table ID: {source['table_id']}"
-                                            )
+        st.caption(f"Showing {len(filtered_chunks)} of {len(chunks)} chunks")
 
-                                        st.caption(
-                                            f"Document ID: {source.get('document_id') or 'N/A'}"
-                                        )
+        for chunk in filtered_chunks:
+            metadata = chunk.get("metadata", {})
+            chunk_id = chunk.get("chunk_id", "unknown")
+            content_type = metadata.get("content_type", "unknown")
+            page_number = metadata.get("page_number", "N/A")
 
-                                        if index < len(sources):
-                                            st.divider()
-
-
-                        else:
-                            st.caption("Source: Not verified")
-
-                        if section_index < len(sections) - 1:
-                            st.divider()
-
-                else:
-                    # Backward compatibility for older chat messages.
-                    st.markdown(message["content"])
+            with st.expander(
+                    f"{chunk_id}  ·  {content_type.title()}  ·  Page {page_number}"
+            ):
+                st.markdown("**Chunk content**")
+                st.text(chunk.get("content", ""))
+                st.markdown("**Metadata**")
+                st.json(metadata)
 
 
-def render_chunk_inspector():
-    chunks = st.session_state.chunks
+# ---------- PAGE NAVIGATION ----------
 
-    st.subheader("Chunk Inspector")
+if selected_page == "PDF Question Answering":
+    # ---------- HEADER ----------
     st.markdown(
-        '<div class="panel-subtitle">Inspect extracted content and metadata stored for each chunk.</div>',
+        '<div class="app-title">PDF Question Answering</div>',
         unsafe_allow_html=True,
     )
 
-    if not chunks:
-        st.info(
-            "The API did not return chunk data. Update /process to return chunks "
-            "or add an endpoint to fetch them."
-        )
-        return
-
-    text_count = sum(
-        chunk.get("metadata", {}).get("content_type") == "text"
-        for chunk in chunks
-    )
-    table_count = sum(
-        chunk.get("metadata", {}).get("content_type") == "table"
-        for chunk in chunks
-    )
-    image_count = sum(
-        chunk.get("metadata", {}).get("content_type") == "image"
-        for chunk in chunks
-    )
-
-    metrics = st.columns(3)
-    metrics[0].metric("Total chunks", len(chunks))
-    metrics[1].metric("Text / tables", f"{text_count} / {table_count}")
-    metrics[2].metric("Images", image_count)
-
-    filter_col, type_col = st.columns([1.6, 1])
-
-    with filter_col:
-        query = st.text_input(
-            "Search chunks",
-            placeholder="Search chunk content or metadata",
-            key="chunk_search",
-        ).strip().lower()
-
-    with type_col:
-        selected_type = st.selectbox(
-            "Content type",
-            ["All", "text", "table", "image"],
-            key="chunk_type",
+    if not has_processed_documents and not st.session_state.chat_history:
+        st.markdown(
+            '<div class="app-subtitle">Upload PDFs and ask questions about their content.</div>',
+            unsafe_allow_html=True,
         )
 
-    filtered_chunks = []
 
-    for chunk in chunks:
-        metadata = chunk.get("metadata", {})
-        content = str(chunk.get("content", ""))
-        searchable = (
-            str(chunk.get("chunk_id", ""))
-            + " "
-            + content
-            + " "
-            + str(metadata)
-        ).lower()
-
-        if query and query not in searchable:
-            continue
-
-        if (
-            selected_type != "All"
-            and metadata.get("content_type") != selected_type
-        ):
-            continue
-
-        filtered_chunks.append(chunk)
-
-    st.caption(f"Showing {len(filtered_chunks)} of {len(chunks)} chunks")
-
-    for chunk in filtered_chunks:
-        metadata = chunk.get("metadata", {})
-        chunk_id = chunk.get("chunk_id", "unknown")
-        content_type = metadata.get("content_type", "unknown")
-        page_number = metadata.get("page_number", "N/A")
-
-        with st.expander(
-            f"{chunk_id}  ·  {content_type.title()}  ·  Page {page_number}"
-        ):
-            st.markdown("**Chunk content**")
-            st.text(chunk.get("content", ""))
-            st.markdown("**Metadata**")
-            st.json(metadata)
-
-
-# ---------- MAIN CONTENT ----------
-if has_processed_documents:
-    chat_col, chunks_col = st.columns([0.95, 1.25], gap="small")
-
-    with chat_col:
-        with st.container(border=True):
-            st.subheader("Chatbot")
-
-            document_names = ", ".join(
-                doc.get("filename", "Unnamed PDF")
-                for doc in st.session_state.processed_documents
-            )
-
+    # ---------- CHAT RENDERING ----------
+    def render_chat_history():
+        if not st.session_state.chat_history:
             st.markdown(
-                f'<div class="panel-subtitle">Documents: {html.escape(document_names)}</div>',
+                '<div class="panel-subtitle">Your conversation will appear here after you ask a question.</div>',
                 unsafe_allow_html=True,
             )
+            return
 
-            with st.container(height=510, border=False):
-                render_chat_history()
+        for message_index, message in enumerate(st.session_state.chat_history):
+            if message["role"] == "user":
+                _, user_col = st.columns([1, 3])
+                with user_col:
+                    safe_message = html.escape(message["content"])
+                    st.markdown(
+                        f"""
+                        <div style="text-align:right;margin:8px 0 14px;">
+                            <span style="
+                                display:inline-block;
+                                background:#2f65a7;
+                                color:white;
+                                padding:10px 16px;
+                                border-radius:18px;
+                                max-width:100%;
+                                overflow-wrap:anywhere;
+                            ">{safe_message}</span>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+            else:
+                with st.container():
+                    sections = message.get("sections", [])
 
-    with chunks_col:
-        with st.container(border=True):
-            render_chunk_inspector()
-else:
-    render_chat_history()
+                    if sections:
+                        for section_index, section in enumerate(sections):
+
+                            # Display the individual question.
+                            st.markdown(f"**{section['question']}**")
+
+                            # Display its answer.
+                            st.markdown(section["answer"])
+
+                            # Display sources belonging to this answer only.
+                            sources = section.get("sources", [])
+
+                            if sources:
+                                # answer generation source expander
+                                with st.container(key=f"source_expander_{message_index}_{section_index}"):
+                                    with st.expander(
+                                            f"Sources ({len(sources)})",
+                                            expanded=False
+                                    ):
+                                        for index, source in enumerate(sources, start=1):
+
+                                            st.markdown(f"**Source {index}**")
+
+                                            st.caption(
+                                                f"ID: {source.get('id') or 'N/A'}"
+                                            )
+
+                                            st.caption(
+                                                f"Filename: {source.get('filename') or 'N/A'}"
+                                            )
+
+                                            st.caption(
+                                                f"Page number: {source.get('page_number') or 'N/A'}"
+                                            )
+
+                                            st.caption(
+                                                f"Content type: {source.get('content_type') or 'N/A'}"
+                                            )
+
+                                            if source.get("table_id") is not None:
+                                                st.caption(
+                                                    f"Table ID: {source['table_id']}"
+                                                )
+
+                                            st.caption(
+                                                f"Document ID: {source.get('document_id') or 'N/A'}"
+                                            )
+
+                                            if index < len(sources):
+                                                st.divider()
 
 
-# ---------- BOTTOM COMPOSER ----------
-with st.container(key="bottom_composer"):
-    upload_col, details_col, process_col = st.columns(
-        [1.2, 4.0, 1.7],
-        vertical_alignment="center",
-        gap="small",
-    )
+                            else:
+                                st.caption("Source: Not verified")
 
-    with upload_col:
-        uploaded_files = st.file_uploader(
-            "Upload PDF files",
-            type=["pdf"],
-            accept_multiple_files=True,
-            key="pdf_uploader",
-            label_visibility="collapsed",
-        )
+                            if section_index < len(sections) - 1:
+                                st.divider()
 
-    with details_col:
-        if uploaded_files:
-            st.caption(
-                "Selected: " + ", ".join(file.name for file in uploaded_files)
-            )
-        else:
-            st.caption("No PDFs selected")
+                    else:
+                        # Backward compatibility for older chat messages.
+                        st.markdown(message["content"])
 
-    with process_col:
-        process_clicked = bool(uploaded_files) and st.button(
-            "Process PDFs",
-            key="process_pdf_button",
-            type="primary",
-            use_container_width=True,
-        )
 
-    # This form is outside the processing conditional, so it appears on reruns.
-    with st.form("question_form", clear_on_submit=True, border=False):
-        question_col, arrow_col = st.columns(
-            [12, 0.8],
+
+
+
+    # ---------- MAIN CONTENT ----------
+    if has_processed_documents:
+        chat_col, chunks_col = st.columns([0.95, 1.25], gap="small")
+
+        with chat_col:
+            with st.container(border=True):
+                st.subheader("Chatbot")
+
+                document_names = ", ".join(
+                    doc.get("filename", "Unnamed PDF")
+                    for doc in st.session_state.processed_documents
+                )
+
+                st.markdown(
+                    f'<div class="panel-subtitle">Documents: {html.escape(document_names)}</div>',
+                    unsafe_allow_html=True,
+                )
+
+                with st.container(height=510, border=False):
+                    render_chat_history()
+
+        with chunks_col:
+            with st.container(border=True):
+                render_chunk_inspector()
+    else:
+        render_chat_history()
+
+    # ---------- BOTTOM COMPOSER ----------
+    with st.container(key="bottom_composer"):
+        upload_col, details_col, process_col = st.columns(
+            [1.2, 4.0, 1.7],
             vertical_alignment="center",
             gap="small",
         )
 
-        with question_col:
-            question = st.text_input(
-                "Question",
-                placeholder=(
-                    "Ask a question..."
-                    if has_processed_documents
-                    else "Ask a question..."
-                ),
+        with upload_col:
+            uploaded_files = st.file_uploader(
+                "Upload PDF files",
+                type=["pdf"],
+                accept_multiple_files=True,
+                key="pdf_uploader",
                 label_visibility="collapsed",
-                disabled=False,
             )
-        #Ask questiion button
-        with arrow_col:
-            submitted = st.form_submit_button(
-                "↑",
+
+        with details_col:
+            if uploaded_files:
+                st.caption(
+                    "Selected: " + ", ".join(file.name for file in uploaded_files)
+                )
+            else:
+                st.caption("No PDFs selected")
+
+        with process_col:
+            process_clicked = bool(uploaded_files) and st.button(
+                "Process PDFs",
+                key="process_pdf_button",
                 type="primary",
-                disabled=False,
-                help="Generate answer",
+                use_container_width=True,
             )
 
-
-# ---------- PROCESS PDFs ----------
-if process_clicked:
-    try:
-        files_payload = [
-            ("files", (file.name, file.getvalue(), "application/pdf"))
-            for file in uploaded_files
-        ]
-
-        with st.spinner("Processing PDFs is in progress..."):
-            response = requests.post(
-                f"{API_BASE_URL}/process",
-                files=files_payload,
-                headers=get_auth_headers(),
-                timeout=REQUEST_TIMEOUT,
+        # This form is outside the processing conditional, so it appears on reruns.
+        with st.form("question_form", clear_on_submit=True, border=False):
+            question_col, arrow_col = st.columns(
+                [12, 0.8],
+                vertical_alignment="center",
+                gap="small",
             )
-            response.raise_for_status()
-            payload = response.json()
 
-        documents = payload.get("documents", [])
-        if not documents:
-            raise ValueError("The API did not return any processed documents.")
+            with question_col:
+                question = st.text_input(
+                    "Question",
+                    placeholder=(
+                        "Ask a question..."
+                        if has_processed_documents
+                        else "Ask a question..."
+                    ),
+                    label_visibility="collapsed",
+                    disabled=False,
+                )
+            # Ask questiion button
+            with arrow_col:
+                submitted = st.form_submit_button(
+                    "↑",
+                    type="primary",
+                    disabled=False,
+                    help="Generate answer",
+                )
 
-        # Preserve previously processed PDFs and update reprocessed PDFs.
-        existing_documents = {
-            doc["document_id"]: doc
-            for doc in st.session_state.processed_documents
-        }
+    # ---------- PROCESS PDFs ----------
+    if process_clicked:
+        try:
+            files_payload = [
+                ("files", (file.name, file.getvalue(), "application/pdf"))
+                for file in uploaded_files
+            ]
 
-        for document in documents:
-            existing_documents[document["document_id"]] = document
+            with st.spinner("Processing PDFs is in progress..."):
+                response = requests.post(
+                    f"{API_BASE_URL}/process",
+                    files=files_payload,
+                    headers=get_auth_headers(),
+                    timeout=REQUEST_TIMEOUT,
+                )
+                response.raise_for_status()
+                payload = response.json()
 
-        st.session_state.processed_documents = list(
-            existing_documents.values()
+            documents = payload.get("documents", [])
+            if not documents:
+                raise ValueError("The API did not return any processed documents.")
+
+            # Preserve previously processed PDFs and update reprocessed PDFs.
+            existing_documents = {
+                doc["document_id"]: doc
+                for doc in st.session_state.processed_documents
+            }
+
+            for document in documents:
+                existing_documents[document["document_id"]] = document
+
+            st.session_state.processed_documents = list(
+                existing_documents.values()
+            )
+
+            # Rebuild chunks for all processed PDFs.
+            st.session_state.chunks = [
+                chunk
+                for document in st.session_state.processed_documents
+                for chunk in document.get("chunks", [])
+            ]
+
+            st.session_state.chat_history = []
+            st.session_state.status = ""
+            st.session_state.status_type = "success"
+            st.rerun()
+
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            detail = "Could not process the PDFs. Check the FastAPI server and response."
+
+            if isinstance(exc, requests.RequestException) and exc.response is not None:
+                try:
+                    detail = exc.response.json().get("detail", detail)
+                except ValueError:
+                    detail = exc.response.text or detail
+
+            st.session_state.status = detail
+            st.session_state.status_type = "error"
+            st.error(detail)
+
+    # ---------- QUESTION ANSWERING ----------
+    if submitted and question.strip():
+        user_question = question.strip()
+
+        st.session_state.chat_history.append(
+            {"role": "user", "content": user_question}
         )
 
-        # Rebuild chunks for all processed PDFs.
-        st.session_state.chunks = [
-            chunk
-            for document in st.session_state.processed_documents
-            for chunk in document.get("chunks", [])
-        ]
+        try:
+            with st.spinner("Finding information and generating answer..."):
+                response = requests.post(
+                    f"{API_BASE_URL}/ask",
+                    json={
+                        "question": user_question,
+                        "history": [
+                            {
+                                "role": message["role"],
+                                "content": message["content"]
+                            }
+                            for message in st.session_state.chat_history[:-1]
+                        ],
+                        "n_results": 20,
+                    },
+                    headers=get_auth_headers(),
+                    timeout=300,
+                )
+                response.raise_for_status()
+                result = response.json()
 
-        st.session_state.chat_history = []
-        st.session_state.status = ""
-        st.session_state.status_type = "success"
+            answer = result["answer"]
+            sections = result.get("sections", [])
+
+            st.session_state.chat_history.append({
+                "role": "assistant",
+                "content": answer,
+                "sections": sections
+            })
+
+            st.session_state.status = ""
+            st.session_state.status_type = "info"
+            st.rerun()
+
+        except requests.RequestException as exc:
+            detail = "Could not connect to FastAPI. Check that the API server is running."
+
+            if exc.response is not None:
+                try:
+                    detail = exc.response.json().get("detail", detail)
+                except ValueError:
+                    detail = exc.response.text or detail
+
+            st.session_state.status = detail
+            st.session_state.status_type = "error"
+            st.error(detail)
+
+
+else:
+    st.title("My Documents")
+    st.caption("View and manage your uploaded PDF documents.")
+
+    if st.button("Refresh Documents", icon="🔄"):
         st.rerun()
-
-    except (requests.RequestException, ValueError, KeyError) as exc:
-        detail = "Could not process the PDFs. Check the FastAPI server and response."
-
-        if isinstance(exc, requests.RequestException) and exc.response is not None:
-            try:
-                detail = exc.response.json().get("detail", detail)
-            except ValueError:
-                detail = exc.response.text or detail
-
-        st.session_state.status = detail
-        st.session_state.status_type = "error"
-        st.error(detail)
-
-
-# ---------- QUESTION ANSWERING ----------
-if submitted and question.strip():
-    user_question = question.strip()
-
-    st.session_state.chat_history.append(
-        {"role": "user", "content": user_question}
-    )
 
     try:
-        with st.spinner("Finding information and generating answer..."):
-            response = requests.post(
-                f"{API_BASE_URL}/ask",
-                json={
-                    "question": user_question,
-                    "history": [
-                        {
-                            "role": message["role"],
-                            "content": message["content"]
-                        }
-                        for message in st.session_state.chat_history[:-1]
-                    ],
-                    "n_results": 20,
-                },
-                headers=get_auth_headers(),
-                timeout=300,
+        with st.spinner("Loading your documents..."):
+            result = fetch_my_documents()
+
+        documents = result.get("documents", [])
+        total_documents = result.get("total_documents", 0)
+
+        st.metric("Total Documents", total_documents)
+
+        if not documents:
+            st.info("You haven't uploaded any documents yet.")
+
+        else:
+            st.subheader("Your Uploaded Documents")
+
+
+            # Search and filter layout
+            search_col, version_col = st.columns([1, 1])
+
+            with search_col:
+                search_query = st.text_input(
+                    "Search Documents",
+                    placeholder="Search by filename...",
+                    key="document_search"
+                ).strip().lower()
+
+            with version_col:
+                available_versions = sorted(
+                    {
+                        doc.get("version", 1)
+                        for doc in documents
+                    }
+                )
+
+                selected_version = st.selectbox(
+                    "Filter by Version",
+                    ["All Versions"] + available_versions,
+                    key="document_version_filter"
+                )
+
+            # Apply filename and version filters
+            filtered_documents = [
+                doc for doc in documents
+                if search_query in doc.get("filename", "").lower()
+                   and (
+                           selected_version == "All Versions"
+                           or doc.get("version", 1) == selected_version
+                   )
+            ]
+
+
+            st.caption(
+                f"Showing {len(filtered_documents)} of {len(documents)} documents"
             )
-            response.raise_for_status()
-            result = response.json()
 
-        answer = result["answer"]
-        sections = result.get("sections", [])
 
-        st.session_state.chat_history.append({
-            "role": "assistant",
-            "content": answer,
-            "sections": sections
-        })
+            def format_datetime(value):
+                if not value:
+                    return "N/A"
 
-        st.session_state.status = ""
-        st.session_state.status_type = "info"
-        st.rerun()
+                try:
+                    parsed_date = datetime.fromisoformat(
+                        value.replace("Z", "+00:00")
+                    )
+
+                    return parsed_date.strftime("%d %b %Y, %I:%M %p")
+
+                except (ValueError, AttributeError):
+                    return str(value)
+
+
+            document_rows = [
+                {
+                    "Filename": doc.get("filename", "N/A"),
+                    "Document ID": doc.get("document_id", "N/A"),
+                    "Total Chunks": doc.get("total_chunks", 0),
+                    "Version": doc.get("version", 1),
+                    "Uploaded At": format_datetime(doc.get("uploaded_at")),
+                    "Last Updated": format_datetime(doc.get("updated_at"))
+                }
+                for doc in filtered_documents
+            ]
+
+            st.dataframe(
+                document_rows,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Filename": st.column_config.TextColumn(
+                        "Filename",
+                        width="large"
+                    ),
+                    "Document ID": st.column_config.TextColumn(
+                        "Document ID",
+                        width="large"
+                    ),
+                    "Total Chunks": st.column_config.NumberColumn(
+                        "Total Chunks",
+                        width="small"
+                    ),
+                    "Version": st.column_config.NumberColumn(
+                        "Version",
+                        width="small"
+                    ),
+                    "Uploaded At": st.column_config.TextColumn(
+                        "Uploaded At",
+                        width="medium"
+                    ),
+                    "Last Updated": st.column_config.TextColumn(
+                        "Last Updated",
+                        width="medium"
+                    )
+                }
+            )
+
+
+            st.subheader("View Document Chunking Details")
+
+            document_options = {
+                doc["document_id"]: doc["filename"]
+                for doc in filtered_documents
+            }
+
+            if document_options:
+                selected_document_id = st.selectbox(
+                    "Select a document",
+                    options=list(document_options.keys()),
+                    format_func=lambda document_id: document_options[document_id],
+                    key="selected_document_details"
+                )
+
+                if st.button("View Details", type="primary"):
+                    st.session_state["view_document_details"] = selected_document_id
+
+
+                if st.session_state.get("view_document_details"):
+                    try:
+                        with st.spinner("Loading document details..."):
+                            details = fetch_document_chunks(
+                                st.session_state["view_document_details"]
+                            )
+
+                        # st.success(
+                        #     f"Loaded {details['chunk_count']} chunks "
+                        #     f"from {details['filename']}"
+                        # )
+
+                        st.divider()
+
+                        # st.subheader(f"Chunk Inspector — {details['filename']}")
+
+                        render_chunk_inspector(details["chunks"])
+
+                    except requests.RequestException as exc:
+                        st.session_state["view_document_details"] = None
+
+                        detail = "Could not retrieve document details."
+
+                        if exc.response is not None:
+                            try:
+                                detail = exc.response.json().get("detail", detail)
+                            except ValueError:
+                                pass
+
+                        st.error(detail)
+
+
+            if search_query and not filtered_documents:
+                st.info("No documents found matching your search.")
 
     except requests.RequestException as exc:
-        detail = "Could not connect to FastAPI. Check that the API server is running."
-
-        if exc.response is not None:
-            try:
-                detail = exc.response.json().get("detail", detail)
-            except ValueError:
-                detail = exc.response.text or detail
-
-        st.session_state.status = detail
-        st.session_state.status_type = "error"
-        st.error(detail)
+        st.error(f"Could not load documents: {exc}")
