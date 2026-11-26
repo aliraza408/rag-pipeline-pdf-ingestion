@@ -27,6 +27,9 @@ defaults = {
     "status_type": "info",
     "access_token": None,
     "current_user": None,
+    "admin_update_target": None,
+    "admin_update_dialog_id": 0,
+    "admin_delete_target": None,
 }
 
 for key, value in defaults.items():
@@ -281,6 +284,19 @@ def fetch_my_documents():
     return response.json()
 
 
+# Retrieves all users' documents and summary metrics (Admin only)
+def fetch_all_documents():
+    response = requests.get(
+        f"{API_BASE_URL}/admin/documents",
+        headers=get_auth_headers(),
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    return response.json()
+
+
 #Retrieves the extracted content of one selected document
 def fetch_document_chunks(document_id):
     response = requests.get(
@@ -294,6 +310,53 @@ def fetch_document_chunks(document_id):
     return response.json()
 
 
+# Retrieves chunks from any user's document (Admin only)
+def fetch_admin_document_chunks(document_id):
+    response = requests.get(
+        f"{API_BASE_URL}/admin/documents/{document_id}/chunks",
+        headers=get_auth_headers(),
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    return response.json()
+
+
+# Updates any user's document (Admin only)
+def update_admin_document(document_id, uploaded_file):
+    response = requests.put(
+        f"{API_BASE_URL}/admin/documents/{document_id}",
+        files={
+            "file": (
+                uploaded_file.name,
+                uploaded_file.getvalue(),
+                "application/pdf"
+            )
+        },
+        headers=get_auth_headers(),
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    return response.json()
+
+
+# Deletes any user's document (Admin only)
+def delete_admin_document(document_id):
+    response = requests.delete(
+        f"{API_BASE_URL}/admin/documents/{document_id}",
+        headers=get_auth_headers(),
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    return response.json()
+
+
+
 # ---------- AUTHENTICATION UI ----------
 
 def get_api_error(response, fallback):
@@ -301,6 +364,139 @@ def get_api_error(response, fallback):
         return response.json().get("detail", fallback)
     except (ValueError, AttributeError):
         return fallback
+
+
+# ---------- ADMIN UPDATE DOCUMENT DIALOG ----------
+
+@st.dialog("Update Document")
+def update_document_dialog(document_id, current_filename):
+
+    st.caption(f"Replace existing document: {current_filename}")
+
+    uploaded_file = st.file_uploader(
+        "Choose replacement PDF",
+        type=["pdf"],
+        key=f"admin_replacement_pdf_{document_id}_{st.session_state['admin_update_dialog_id']}"
+    )
+
+    if uploaded_file:
+        st.success(f"Selected PDF: {uploaded_file.name}")
+
+    st.divider()
+
+    cancel_col, process_col = st.columns(2)
+
+    with cancel_col:
+        if st.button(
+            "Cancel",
+            use_container_width=True,
+            key=f"cancel_update_{document_id}"
+        ):
+            st.session_state["admin_update_target"] = None
+            st.rerun()
+
+    with process_col:
+        if st.button(
+            "Process Update",
+            type="primary",
+            disabled=uploaded_file is None,
+            use_container_width=True,
+            key=f"process_update_{document_id}"
+        ):
+            try:
+                with st.spinner("Processing document update..."):
+
+                    update_result = update_admin_document(
+                        document_id,
+                        uploaded_file
+                    )
+
+                st.session_state["admin_update_target"] = None
+                st.session_state["admin_document_chunks"] = None
+                st.session_state["admin_view_document_details"] = None
+
+                st.success(
+                    update_result.get(
+                        "message",
+                        "Document updated successfully."
+                    )
+                )
+
+                st.rerun()
+
+            except requests.RequestException as exc:
+
+                detail = "Could not update the document."
+
+                if exc.response is not None:
+                    detail = get_api_error(exc.response, detail)
+
+                st.error(detail)
+
+
+# ---------- ADMIN DELETE DOCUMENT DIALOG ----------
+
+@st.dialog("Confirm Document Deletion")
+def delete_document_dialog(document_id, filename):
+
+    st.warning(
+        f"Are you sure you want to delete **{filename}**?"
+    )
+
+    st.caption(
+        "This action cannot be undone. The document and its "
+        "associated chunks and embeddings will be permanently deleted."
+    )
+
+    st.divider()
+
+    cancel_col, confirm_col = st.columns(2)
+
+    with cancel_col:
+        if st.button(
+            "Cancel",
+            use_container_width=True,
+            key=f"cancel_delete_{document_id}"
+        ):
+            st.session_state["admin_delete_target"] = None
+            st.rerun()
+
+    with confirm_col:
+        if st.button(
+            "Confirm Delete",
+            type="primary",
+            use_container_width=True,
+            key=f"confirm_delete_{document_id}"
+        ):
+            try:
+                with st.spinner("Deleting document..."):
+
+                    delete_result = delete_admin_document(document_id)
+
+                st.session_state["admin_delete_target"] = None
+                st.session_state["admin_document_chunks"] = None
+                st.session_state["admin_view_document_details"] = None
+                st.session_state["admin_selected_document"] = None
+                st.session_state["admin_chunks_initialized"] = False
+
+                st.success(
+                    delete_result.get(
+                        "message",
+                        f"{filename} deleted successfully."
+                    )
+                )
+
+                st.rerun()
+
+            except requests.RequestException as exc:
+
+                detail = "Could not delete the document."
+
+                if exc.response is not None:
+                    detail = get_api_error(exc.response, detail)
+
+                st.error(detail)
+
 
 with st.container(key="auth_screen_ui"):
     if not st.session_state.access_token:
@@ -469,12 +665,22 @@ with st.sidebar:
 
     st.divider()
 
+    #Left sidebar navigation
+    navigation_options = [
+        "PDF Question Answering",
+        "My Documents"
+    ]
+
+    if current_user["role"].lower() == "admin":
+        navigation_options.append("All Documents")
+
+    # Reset selection if it is not available for the current role
+    if st.session_state.get("selected_page") not in navigation_options:
+        st.session_state["selected_page"] = "PDF Question Answering"
+
     selected_page = st.radio(
         "Navigation",
-        [
-            "PDF Question Answering",
-            "My Documents"
-        ],
+        navigation_options,
         key="selected_page",
         label_visibility="collapsed",
         width="stretch"
@@ -904,7 +1110,7 @@ if selected_page == "PDF Question Answering":
             st.error(detail)
 
 
-else:
+elif selected_page == "My Documents":
     st.title("My Documents")
     st.caption("View and manage your uploaded PDF documents.")
 
@@ -1083,3 +1289,359 @@ else:
 
     except requests.RequestException as exc:
         st.error(f"Could not load documents: {exc}")
+
+
+else:
+    # ---------- ADMIN: ALL DOCUMENTS ----------
+    st.title("All Documents")
+    st.caption("View and manage documents uploaded by all users.")
+
+    tab_documents, tab_chunks = st.tabs([
+        "📁 View Documents",
+        "🔍 View Document Chunks"
+    ])
+
+
+    with tab_documents:
+        if st.button("Refresh Documents", icon="🔄"):
+            st.rerun()
+
+        try:
+            with st.spinner("Loading all documents..."):
+                result = fetch_all_documents()
+
+            # Summary metrics
+            total_users = result.get("total_users", 0)
+            total_documents = result.get("total_documents", 0)
+            total_chunks = result.get("total_chunks", 0)
+
+            metric_col1, metric_col2, metric_col3 = st.columns(3)
+
+            metric_col1.metric("Total Users", total_users)
+            metric_col2.metric("Total Documents", total_documents)
+            metric_col3.metric("Total Chunks", total_chunks)
+
+            # ---------- ALL DOCUMENTS TABLE ONLY SHOW TO ADMIN----------
+
+            documents = result.get("documents", [])
+
+            if not documents:
+                st.info("No documents found.")
+
+            else:
+                st.subheader("All Uploaded Documents")
+
+                # Search and filter layout
+                search_col, user_col, version_col = st.columns([1, 1, 1])
+
+                with search_col:
+                    search_query = st.text_input(
+                        "Search Documents",
+                        placeholder="Search by filename...",
+                        key="admin_document_search"
+                    ).strip().lower()
+
+                with user_col:
+                    user_options = ["All Users"] + sorted({
+                        doc.get("email", "")
+                        for doc in documents
+                        if doc.get("email")
+                    })
+
+                    selected_user = st.selectbox(
+                        "Filter by User",
+                        user_options,
+                        key="admin_user_filter"
+                    )
+
+                with version_col:
+                    available_versions = sorted({
+                        doc.get("version", 1)
+                        for doc in documents
+                    })
+
+                    selected_version = st.selectbox(
+                        "Filter by Version",
+                        ["All Versions"] + available_versions,
+                        key="admin_version_filter"
+                    )
+
+                # Apply all three filters together
+                filtered_documents = [
+                    doc for doc in documents
+                    if search_query in (doc.get("filename") or "").lower()
+                       and (
+                               selected_user == "All Users"
+                               or doc.get("email") == selected_user
+                       )
+                       and (
+                               selected_version == "All Versions"
+                               or doc.get("version", 1) == selected_version
+                       )
+                ]
+
+                st.caption(
+                    f"Showing {len(filtered_documents)} of {len(documents)} documents"
+                )
+
+
+                def format_admin_datetime(value):
+                    if not value:
+                        return "N/A"
+
+                    try:
+                        parsed_date = datetime.fromisoformat(
+                            value.replace("Z", "+00:00")
+                        )
+
+                        return parsed_date.strftime("%d %b %Y, %I:%M %p")
+
+                    except (ValueError, AttributeError):
+                        return str(value)
+
+
+                document_rows = [
+                    {
+                        "Filename": doc.get("filename", "N/A"),
+                        "Document ID": doc.get("document_id", "N/A"),
+                        "Username": doc.get("username", "N/A"),
+                        "Email": doc.get("email", "N/A"),
+                        "Total Chunks": doc.get("total_chunks", 0),
+                        "Version": doc.get("version", 1),
+                        "Uploaded At": format_admin_datetime(
+                            doc.get("uploaded_at")
+                        ),
+                        "Last Updated": format_admin_datetime(
+                            doc.get("updated_at")
+                        )
+                    }
+                    for doc in filtered_documents
+                ]
+
+                if not filtered_documents:
+                    st.info("No documents found matching your search.")
+
+
+                else:
+
+                    # ---------- ADMIN DOCUMENT TABLE CONTAINER ----------
+
+                    with st.container(border=True):
+
+                        # Document table
+
+                        st.dataframe(
+                            document_rows,
+                            use_container_width=True,
+                            hide_index=True,
+                            height=450,
+                            on_select="rerun",
+                            selection_mode="single-row",
+                            key="admin_documents_table",
+                            column_config={
+                                "Filename": st.column_config.TextColumn(
+                                    "Filename",
+                                    width="large"
+                                ),
+                                "Document ID": st.column_config.TextColumn(
+                                    "Document ID",
+                                    width="large"
+                                ),
+                                "Username": st.column_config.TextColumn(
+                                    "Username",
+                                    width="medium"
+                                ),
+                                "Email": st.column_config.TextColumn(
+                                    "Email",
+                                    width="large"
+                                ),
+                                "Total Chunks": st.column_config.NumberColumn(
+                                    "Total Chunks",
+                                    width="small"
+                                ),
+                                "Version": st.column_config.NumberColumn(
+                                    "Version",
+                                    width="small"
+                                ),
+                                "Uploaded At": st.column_config.TextColumn(
+                                    "Uploaded At",
+                                    width="medium"
+                                ),
+                                "Last Updated": st.column_config.TextColumn(
+                                    "Last Updated",
+                                    width="medium"
+                                )
+                            }
+                        )
+
+                        # ---------- SELECTED DOCUMENT ACTION BAR ----------
+
+                        table_state = st.session_state.get(
+                            "admin_documents_table", {}
+                        )
+
+                        selected_rows = table_state.get(
+                            "selection", {}
+                        ).get("rows", [])
+
+                        if selected_rows:
+                            selected_index = selected_rows[0]
+                            selected_document = filtered_documents[selected_index]
+
+                            selected_document_id = selected_document["document_id"]
+                            selected_filename = selected_document["filename"]
+
+                            # Popup-style action panel inside the table container
+                            # st.divider()
+
+                            with st.container(border=True):
+                                info_col, action_col = st.columns([2, 3])
+
+                                with info_col:
+                                #     st.markdown("**Selected Document**")
+                                    st.write(selected_filename)
+
+                                with action_col:
+                                    view_col, update_col, delete_col = st.columns(3)
+
+                                    with view_col:
+                                        view_clicked = st.button(
+                                            "View",
+                                            icon=":material/visibility:",
+                                            use_container_width=True,
+                                            key="admin_view_selected"
+                                        )
+
+                                    with update_col:
+                                        update_clicked = st.button(
+                                            "Update",
+                                            icon=":material/edit:",
+                                            use_container_width=True,
+                                            key="admin_update_selected"
+                                        )
+
+                                    with delete_col:
+                                        delete_clicked = st.button(
+                                            "Delete",
+                                            icon=":material/delete:",
+                                            use_container_width=True,
+                                            key="admin_delete_selected"
+                                        )
+
+                                    if update_clicked:
+                                        st.session_state["admin_update_target"] = selected_document_id
+                                        st.session_state["admin_update_dialog_id"] += 1
+
+                                    if delete_clicked:
+                                        st.session_state["admin_delete_target"] = selected_document_id
+
+                                    # ---------- VIEW SELECTED DOCUMENT ----------
+
+                                    if view_clicked:
+                                        try:
+                                            with st.spinner("Loading document chunks..."):
+                                                details = fetch_admin_document_chunks(selected_document_id)
+
+                                            # Pass the selected document to the Chunk Inspector tab
+                                            st.session_state["admin_selected_document"] = selected_document_id
+                                            st.session_state["admin_view_document_details"] = selected_document_id
+                                            st.session_state["admin_document_chunks"] = details
+                                            st.session_state["admin_chunks_initialized"] = True
+
+                                            st.success(
+                                                f"Chunks loaded for {selected_filename}. "
+                                                "Open the View Document Chunks tab to inspect them."
+                                            )
+
+                                        except requests.RequestException as exc:
+                                            st.error(f"Could not load document chunks: {exc}")
+
+                                    # ---------- OPEN UPDATE POPUP ----------
+
+                                    if st.session_state.get("admin_update_target") == selected_document_id:
+                                        update_document_dialog(
+                                            selected_document_id,
+                                            selected_filename
+                                        )
+
+                                    # ---------- OPEN DELETE CONFIRMATION POPUP ----------
+
+                                    if st.session_state.get("admin_delete_target") == selected_document_id:
+                                        delete_document_dialog(
+                                            selected_document_id,
+                                            selected_filename
+                                        )
+
+                    # ---------- ADMIN: UPDATE DOCUMENT ----------
+
+
+        except requests.RequestException as exc:
+            st.error(f"Could not load all documents: {exc}")
+
+
+    with tab_chunks:
+        # ---------- ADMIN: VIEW DOCUMENT CHUNKS ----------
+
+        st.subheader("View Document Chunks")
+
+        documents = result.get("documents", [])
+
+        if not documents:
+            st.info("No documents available.")
+
+        else:
+            document_options = {
+                doc["document_id"]: doc["filename"]
+                for doc in documents
+            }
+
+            # Latest document (API returns newest first)
+            latest_document_id = next(iter(document_options))
+
+            # Automatically load the latest document only once
+            if not st.session_state.get("admin_chunks_initialized"):
+
+                st.session_state["admin_selected_document"] = latest_document_id
+
+                try:
+                    with st.spinner("Loading latest document chunks..."):
+                        details = fetch_admin_document_chunks(latest_document_id)
+
+                    st.session_state["admin_view_document_details"] = latest_document_id
+                    st.session_state["admin_document_chunks"] = details
+                    st.session_state["admin_chunks_initialized"] = True
+
+                except requests.RequestException as exc:
+                    st.error(f"Could not load latest document chunks: {exc}")
+
+            # Document dropdown
+            selected_admin_document_id = st.selectbox(
+                "Select a document",
+                options=list(document_options.keys()),
+                format_func=lambda document_id: document_options[document_id],
+                key="admin_selected_document"
+            )
+
+            # Load selected document only after clicking
+            if st.button("View Chunks", type="primary", key="admin_view_chunks_button"):
+
+                try:
+                    with st.spinner("Loading document chunks..."):
+                        details = fetch_admin_document_chunks(
+                            selected_admin_document_id
+                        )
+
+                    st.session_state["admin_view_document_details"] = (
+                        selected_admin_document_id
+                    )
+                    st.session_state["admin_document_chunks"] = details
+
+                except requests.RequestException as exc:
+                    st.error(f"Could not retrieve document chunks: {exc}")
+
+            # Display currently loaded chunks
+            details = st.session_state.get("admin_document_chunks")
+
+            if details:
+                st.divider()
+                render_chunk_inspector(details["chunks"])
