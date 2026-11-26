@@ -238,6 +238,44 @@ def get_chunks(
     }
 
 
+# Admin endpoint: Retrieve chunks from any user's document
+@app.get("/admin/documents/{document_id}/chunks")
+def get_admin_document_chunks(
+    document_id: str,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    # Find document without restricting ownership
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if document is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found."
+        )
+
+    # Retrieve chunks using the original owner's ID
+    chunks = get_document_chunks(
+        document_id=document_id,
+        user_id=document.user_id
+    )
+
+    if not chunks:
+        raise HTTPException(
+            status_code=404,
+            detail="Chunk data is unavailable. Process the PDF again."
+        )
+
+    return {
+        "document_id": document_id,
+        "filename": document.filename,
+        "chunk_count": len(chunks),
+        "chunks": chunks
+    }
+
+
 #Endpoint that retrieves documents belonging only to the authenticated user
 @app.get("/documents/me")
 def get_my_documents(
