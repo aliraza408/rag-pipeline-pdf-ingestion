@@ -30,6 +30,9 @@ defaults = {
     "admin_update_target": None,
     "admin_update_dialog_id": 0,
     "admin_delete_target": None,
+    "user_selected_document": None,
+    "user_document_chunks": None,
+    "user_chunks_initialized": False,
 }
 
 for key, value in defaults.items():
@@ -224,6 +227,21 @@ st.markdown(
     }
     section[data-testid="stSidebar"] div[data-testid="stRadio"] > label {
     display: none !important;
+    }
+    
+    /* User dashboard metric cards */
+    .st-key-user_total_documents_card,
+    .st-key-user_total_chunks_card {
+        background-color: #1B2635;
+        border: 1px solid #34465C;
+        border-radius: 12px;
+        padding: 16px;
+        transition: border-color 0.2s ease;
+    }
+    
+    .st-key-user_total_documents_card:hover,
+    .st-key-user_total_chunks_card:hover {
+        border-color: #5279A8;
     }
     
     @media (max-width: 900px) {
@@ -1110,185 +1128,260 @@ if selected_page == "PDF Question Answering":
             st.error(detail)
 
 
+
 elif selected_page == "My Documents":
+
     st.title("My Documents")
     st.caption("View and manage your uploaded PDF documents.")
 
-    if st.button("Refresh Documents", icon="🔄"):
-        st.rerun()
+    tab_documents, tab_chunks = st.tabs([
+        "📁 View Documents",
+        "🔍 View Document Chunks"
+    ])
 
-    try:
-        with st.spinner("Loading your documents..."):
-            result = fetch_my_documents()
+    # ---------- TAB 1: VIEW DOCUMENTS ----------
 
-        documents = result.get("documents", [])
-        total_documents = result.get("total_documents", 0)
+    with tab_documents:
 
-        st.metric("Total Documents", total_documents)
+        # if st.button("Refresh Documents", icon="🔄"):
+        #     st.rerun()
 
-        if not documents:
-            st.info("You haven't uploaded any documents yet.")
+        try:
+            with st.spinner("Loading your documents..."):
+                result = fetch_my_documents()
 
-        else:
-            st.subheader("Your Uploaded Documents")
+            documents = result.get("documents", [])
+            total_documents = result.get("total_documents", 0)
 
+            # Summary metrics
+            total_chunks = sum(
+                doc.get("total_chunks", 0)
+                for doc in documents
+            )
 
-            # Search and filter layout
-            search_col, version_col = st.columns([1, 1])
+            metric_col1, metric_col2 = st.columns(2)
 
-            with search_col:
-                search_query = st.text_input(
-                    "Search Documents",
-                    placeholder="Search by filename...",
-                    key="document_search"
-                ).strip().lower()
+            # Total Documents Card
+            with metric_col1:
+                with st.container(key="user_total_documents_card", border=True):
+                    value_col, icon_col = st.columns(
+                        [4, 1],
+                        vertical_alignment="center"
+                    )
 
-            with version_col:
-                available_versions = sorted(
-                    {
+                    with value_col:
+                        st.metric("Total Documents", total_documents)
+
+                    with icon_col:
+                        st.markdown(
+                            "<div style='text-align:right; font-size:30px; color:#75A9F7;'>"
+                            "📄</div>",
+                            unsafe_allow_html=True
+                        )
+
+            # Total Chunks Card
+            with metric_col2:
+                with st.container(key="user_total_chunks_card", border=True):
+                    value_col, icon_col = st.columns(
+                        [4, 1],
+                        vertical_alignment="center"
+                    )
+
+                    with value_col:
+                        st.metric("Total Chunks", total_chunks)
+
+                    with icon_col:
+                        st.markdown(
+                            "<div style='text-align:right; font-size:30px; color:#75A9F7;'>"
+                            "🗂️</div>",
+                            unsafe_allow_html=True
+                        )
+
+            if not documents:
+                st.info("You haven't uploaded any documents yet.")
+
+            else:
+                st.subheader("Your Uploaded Documents")
+
+                # Search and version filter
+                search_col, version_col = st.columns([1, 1])
+
+                with search_col:
+                    search_query = st.text_input(
+                        "Search Documents",
+                        placeholder="Search by filename...",
+                        key="document_search"
+                    ).strip().lower()
+
+                with version_col:
+                    available_versions = sorted({
                         doc.get("version", 1)
                         for doc in documents
+                    })
+
+                    selected_version = st.selectbox(
+                        "Filter by Version",
+                        ["All Versions"] + available_versions,
+                        key="document_version_filter"
+                    )
+
+                # Apply filters
+                filtered_documents = [
+                    doc for doc in documents
+                    if search_query in (doc.get("filename") or "").lower()
+                    and (
+                        selected_version == "All Versions"
+                        or doc.get("version", 1) == selected_version
+                    )
+                ]
+
+                st.caption(
+                    f"Showing {len(filtered_documents)} "
+                    f"of {len(documents)} documents"
+                )
+
+                def format_datetime(value):
+                    if not value:
+                        return "N/A"
+
+                    try:
+                        parsed_date = datetime.fromisoformat(
+                            value.replace("Z", "+00:00")
+                        )
+                        return parsed_date.strftime("%d %b %Y, %I:%M %p")
+
+                    except (ValueError, AttributeError):
+                        return str(value)
+
+                document_rows = [
+                    {
+                        "Filename": doc.get("filename", "N/A"),
+                        "Document ID": doc.get("document_id", "N/A"),
+                        "Total Chunks": doc.get("total_chunks", 0),
+                        "Version": doc.get("version", 1),
+                        "Uploaded At": format_datetime(doc.get("uploaded_at")),
+                        "Last Updated": format_datetime(doc.get("updated_at"))
+                    }
+                    for doc in filtered_documents
+                ]
+
+                st.dataframe(
+                    document_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Filename": st.column_config.TextColumn(
+                            "Filename",
+                            width="large"
+                        ),
+                        "Document ID": st.column_config.TextColumn(
+                            "Document ID",
+                            width="large"
+                        ),
+                        "Total Chunks": st.column_config.NumberColumn(
+                            "Total Chunks",
+                            width="small"
+                        ),
+                        "Version": st.column_config.NumberColumn(
+                            "Version",
+                            width="small"
+                        ),
+                        "Uploaded At": st.column_config.TextColumn(
+                            "Uploaded At",
+                            width="medium"
+                        ),
+                        "Last Updated": st.column_config.TextColumn(
+                            "Last Updated",
+                            width="medium"
+                        )
                     }
                 )
 
-                selected_version = st.selectbox(
-                    "Filter by Version",
-                    ["All Versions"] + available_versions,
-                    key="document_version_filter"
-                )
+                if search_query and not filtered_documents:
+                    st.info("No documents found matching your search.")
 
-            # Apply filename and version filters
-            filtered_documents = [
-                doc for doc in documents
-                if search_query in doc.get("filename", "").lower()
-                   and (
-                           selected_version == "All Versions"
-                           or doc.get("version", 1) == selected_version
-                   )
-            ]
+        except requests.RequestException as exc:
+            st.error(f"Could not load documents: {exc}")
 
+    # ---------- TAB 2: VIEW DOCUMENT CHUNKS ----------
 
-            st.caption(
-                f"Showing {len(filtered_documents)} of {len(documents)} documents"
-            )
+    with tab_chunks:
 
+        st.subheader("View Document Chunks")
 
-            def format_datetime(value):
-                if not value:
-                    return "N/A"
+        try:
+            with st.spinner("Loading your documents..."):
+                result = fetch_my_documents()
 
-                try:
-                    parsed_date = datetime.fromisoformat(
-                        value.replace("Z", "+00:00")
+            documents = result.get("documents", [])
+
+            if not documents:
+                st.info("Upload and process a PDF to view its chunks.")
+
+            else:
+                document_options = {
+                    doc["document_id"]: doc["filename"]
+                    for doc in documents
+                }
+
+                # Latest uploaded document
+                latest_document_id = next(iter(document_options))
+
+                # Automatically load latest document once
+                if not st.session_state.get("user_chunks_initialized"):
+
+                    st.session_state["user_selected_document"] = (
+                        latest_document_id
                     )
 
-                    return parsed_date.strftime("%d %b %Y, %I:%M %p")
+                    try:
+                        with st.spinner("Loading latest document chunks..."):
+                            details = fetch_document_chunks(
+                                latest_document_id
+                            )
 
-                except (ValueError, AttributeError):
-                    return str(value)
+                        st.session_state["user_document_chunks"] = details
+                        st.session_state["user_chunks_initialized"] = True
 
+                    except requests.RequestException as exc:
+                        st.error(f"Could not load latest document chunks: {exc}")
 
-            document_rows = [
-                {
-                    "Filename": doc.get("filename", "N/A"),
-                    "Document ID": doc.get("document_id", "N/A"),
-                    "Total Chunks": doc.get("total_chunks", 0),
-                    "Version": doc.get("version", 1),
-                    "Uploaded At": format_datetime(doc.get("uploaded_at")),
-                    "Last Updated": format_datetime(doc.get("updated_at"))
-                }
-                for doc in filtered_documents
-            ]
-
-            st.dataframe(
-                document_rows,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "Filename": st.column_config.TextColumn(
-                        "Filename",
-                        width="large"
-                    ),
-                    "Document ID": st.column_config.TextColumn(
-                        "Document ID",
-                        width="large"
-                    ),
-                    "Total Chunks": st.column_config.NumberColumn(
-                        "Total Chunks",
-                        width="small"
-                    ),
-                    "Version": st.column_config.NumberColumn(
-                        "Version",
-                        width="small"
-                    ),
-                    "Uploaded At": st.column_config.TextColumn(
-                        "Uploaded At",
-                        width="medium"
-                    ),
-                    "Last Updated": st.column_config.TextColumn(
-                        "Last Updated",
-                        width="medium"
-                    )
-                }
-            )
-
-
-            st.subheader("View Document Chunking Details")
-
-            document_options = {
-                doc["document_id"]: doc["filename"]
-                for doc in filtered_documents
-            }
-
-            if document_options:
+                # Document selector
                 selected_document_id = st.selectbox(
                     "Select a document",
                     options=list(document_options.keys()),
                     format_func=lambda document_id: document_options[document_id],
-                    key="selected_document_details"
+                    key="user_selected_document"
                 )
 
-                if st.button("View Details", type="primary"):
-                    st.session_state["view_document_details"] = selected_document_id
+                # Load selected document
+                if st.button(
+                    "View Chunks",
+                    type="primary",
+                    key="user_view_chunks_button"
+                ):
 
-
-                if st.session_state.get("view_document_details"):
                     try:
-                        with st.spinner("Loading document details..."):
+                        with st.spinner("Loading document chunks..."):
                             details = fetch_document_chunks(
-                                st.session_state["view_document_details"]
+                                selected_document_id
                             )
 
-                        # st.success(
-                        #     f"Loaded {details['chunk_count']} chunks "
-                        #     f"from {details['filename']}"
-                        # )
-
-                        st.divider()
-
-                        # st.subheader(f"Chunk Inspector — {details['filename']}")
-
-                        render_chunk_inspector(details["chunks"])
+                        st.session_state["user_document_chunks"] = details
 
                     except requests.RequestException as exc:
-                        st.session_state["view_document_details"] = None
+                        st.error(f"Could not retrieve document chunks: {exc}")
 
-                        detail = "Could not retrieve document details."
+                # Display loaded chunks
+                details = st.session_state.get("user_document_chunks")
 
-                        if exc.response is not None:
-                            try:
-                                detail = exc.response.json().get("detail", detail)
-                            except ValueError:
-                                pass
+                if details:
+                    st.divider()
+                    render_chunk_inspector(details.get("chunks", []))
 
-                        st.error(detail)
+        except requests.RequestException as exc:
+            st.error(f"Could not load your documents: {exc}")
 
-
-            if search_query and not filtered_documents:
-                st.info("No documents found matching your search.")
-
-    except requests.RequestException as exc:
-        st.error(f"Could not load documents: {exc}")
 
 
 else:
@@ -1303,8 +1396,8 @@ else:
 
 
     with tab_documents:
-        if st.button("Refresh Documents", icon="🔄"):
-            st.rerun()
+        # if st.button("Refresh Documents", icon="🔄"):
+        #     st.rerun()
 
         try:
             with st.spinner("Loading all documents..."):
