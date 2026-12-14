@@ -1,6 +1,6 @@
 import io
 import uuid
-from typing import Any
+from typing import Any, Literal
 import traceback
 import hashlib
 import os
@@ -12,13 +12,15 @@ from pydantic import BaseModel, Field
 from rag.ingestion import extract_pdf
 from rag.chunking import create_recursive_character_chunks
 from rag.embedding import create_embeddings
-from rag.chromadb_vector_store import (
-    replace_document_embeddings,
-    get_document_chunks,
-    backup_document_embeddings,
-    restore_document_embeddings,
-    update_document_metadata,
-    delete_document
+
+from rag.weaviate_vector_store import (
+    store_embeddings,
+    get_document_chunks as get_weaviate_document_chunks,
+    backup_document_embeddings as backup_weaviate_document_embeddings,
+    restore_document_embeddings as restore_weaviate_document_embeddings,
+    update_document_metadata as update_weaviate_document_metadata,
+    replace_document_embeddings as replace_weaviate_document_embeddings,
+    delete_document as delete_weaviate_document
 )
 from rag.generation import generate_answer
 from rag.image_processing import extract_images, create_image_chunks
@@ -26,16 +28,19 @@ from rag.image_processing import extract_images, create_image_chunks
 from auth.routes import router as auth_router
 from auth.dependencies import get_current_user, require_admin
 
-from database.models import User, Document
+from database.models import User, Document, Organization
 from database.connection import get_db
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
 from datetime import datetime, timezone
 
+from organization.routes import router as organization_router
+
 app = FastAPI(title="PDF RAG API", version="1.0.0")
 
 app.include_router(auth_router)
+app.include_router(organization_router)
 
 DOCUMENT_CHUNKS: dict[str, list[dict[str, Any]]] = {}
 DOCUMENT_NAMES: dict[str, str] = {}
@@ -45,6 +50,7 @@ class QuestionRequest(BaseModel):
     question: str
     history: list[dict[str, str]] = Field(default_factory=list)
     n_results: int = 5
+    search_type: Literal["semantic", "bm25", "hybrid"] = "hybrid"
 
 
 @app.get("/health")
@@ -91,6 +97,7 @@ async def process_documents(
 
         existing_document = db.query(Document).filter(
             Document.user_id == current_user.id,
+            Document.organization_id == current_user.organization_id,
             Document.filename == file.filename,
             Document.document_hash == document_hash
         ).first()
@@ -105,10 +112,14 @@ async def process_documents(
             DOCUMENT_NAMES[existing_document.document_id] = existing_document.filename
 
             if existing_chunks is None:
-                existing_chunks = get_document_chunks(
+
+                # First, retrieve chunks from Weaviate
+                existing_chunks = get_weaviate_document_chunks(
                     document_id=existing_document.document_id,
-                    user_id=current_user.id
+                    user_id=current_user.id,
+                    organization_id=current_user.organization_id
                 )
+
 
                 DOCUMENT_CHUNKS[existing_document.document_id] = existing_chunks
 
@@ -122,9 +133,12 @@ async def process_documents(
 
             continue
 
-
         pdf_file = io.BytesIO(pdf_bytes)
         pdf_file.name = file.filename
+
+        # Track storage and database transaction status
+        weaviate_storage_started = False
+        postgres_committed = False
 
         try:
             elements = extract_pdf(pdf_file)
@@ -150,14 +164,17 @@ async def process_documents(
                 metadata["filename"] = file.filename
                 metadata["document_hash"] = document_hash
                 metadata["user_id"] = str(current_user.id)
+                metadata["organization_id"] = str(current_user.organization_id)
 
             embeddings = create_embeddings(chunks)
 
-            replace_document_embeddings(
-                document_id=document_id,
+            # Store new document chunks in Weaviate
+            weaviate_storage_started = True
+
+            store_embeddings(
                 chunks=chunks,
                 embeddings=embeddings,
-                user_id=current_user.id
+                organization_id=current_user.organization_id
             )
 
             # Create a new document record in PostgreSQL
@@ -165,6 +182,7 @@ async def process_documents(
                 document_id=document_id,
                 filename=file.filename,
                 user_id=current_user.id,
+                organization_id=current_user.organization_id,
                 total_chunks=len(chunks),
                 document_hash=document_hash,
                 version=1
@@ -172,6 +190,9 @@ async def process_documents(
 
             db.add(new_document)
             db.commit()
+
+            # PostgreSQL successfully saved the document
+            postgres_committed = True
 
 
             # store_embeddings(chunks, embeddings)
@@ -185,12 +206,50 @@ async def process_documents(
                 "chunks": chunks,
             })
 
+
         except Exception as exc:
+
             db.rollback()
 
+            # Remove Weaviate chunks if PostgreSQL did not commit
+
+            if weaviate_storage_started and not postgres_committed:
+
+                try:
+
+                    deleted_chunks = delete_weaviate_document(
+
+                        document_id=document_id,
+
+                        user_id=current_user.id,
+
+                        organization_id=current_user.organization_id
+
+                    )
+
+                    print(
+
+                        f"Cleanup completed: {deleted_chunks} "
+
+                        f"Weaviate chunks deleted for {document_id}"
+
+                    )
+
+
+                except Exception as cleanup_error:
+
+                    print("CRITICAL: Weaviate cleanup failed!")
+
+                    print("Original error:", str(exc))
+
+                    print("Cleanup error:", str(cleanup_error))
+
             raise HTTPException(
+
                 status_code=500,
+
                 detail=f"Processing {file.filename} failed: {exc}",
+
             ) from exc
 
     return {
@@ -200,16 +259,18 @@ async def process_documents(
 
 
 
+
 @app.get("/chunks/{document_id}")
 def get_chunks(
     document_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    # Check document ownership in PostgreSQL
+    # Step 1: Verify document ownership and organization in PostgreSQL
     document = db.query(Document).filter(
         Document.document_id == document_id,
-        Document.user_id == current_user.id
+        Document.user_id == current_user.id,
+        Document.organization_id == current_user.organization_id
     ).first()
 
     if document is None:
@@ -218,36 +279,44 @@ def get_chunks(
             detail="Document not found or you do not have permission to access it."
         )
 
-    # Retrieve chunks from ChromaDB
-    chunks = get_document_chunks(
+    # Step 2: Retrieve chunks from the user's Weaviate tenant
+    chunks = get_weaviate_document_chunks(
         document_id=document_id,
-        user_id=current_user.id
+        user_id=current_user.id,
+        organization_id=current_user.organization_id
     )
 
+
+    # Step 4: Handle unavailable chunk data
     if not chunks:
         raise HTTPException(
             status_code=404,
             detail="Chunk data is unavailable. Process the PDF again."
         )
 
+    # Step 5: Return document chunks
     return {
         "document_id": document_id,
         "filename": document.filename,
         "chunk_count": len(chunks),
-        "chunks": chunks,
+        "chunks": chunks
     }
 
 
+
 # Admin endpoint: Retrieve chunks from any user's document
+# within the Admin's organization
+
 @app.get("/admin/documents/{document_id}/chunks")
 def get_admin_document_chunks(
     document_id: str,
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    # Find document without restricting ownership
+    # Step 1: Find the document within the Admin's organization
     document = db.query(Document).filter(
-        Document.document_id == document_id
+        Document.document_id == document_id,
+        Document.organization_id == current_user.organization_id
     ).first()
 
     if document is None:
@@ -256,24 +325,29 @@ def get_admin_document_chunks(
             detail="Document not found."
         )
 
-    # Retrieve chunks using the original owner's ID
-    chunks = get_document_chunks(
+    # Step 2: Retrieve chunks from the Admin's Weaviate tenant
+    chunks = get_weaviate_document_chunks(
         document_id=document_id,
-        user_id=document.user_id
+        user_id=document.user_id,
+        organization_id=current_user.organization_id
     )
 
+
+    # Step 4: Handle unavailable chunks
     if not chunks:
         raise HTTPException(
             status_code=404,
             detail="Chunk data is unavailable. Process the PDF again."
         )
 
+    # Step 5: Return document information and chunks
     return {
         "document_id": document_id,
         "filename": document.filename,
         "chunk_count": len(chunks),
         "chunks": chunks
     }
+
 
 
 #Endpoint that retrieves documents belonging only to the authenticated user
@@ -283,7 +357,8 @@ def get_my_documents(
     db: Session = Depends(get_db)
 ):
     documents = db.query(Document).filter(
-        Document.user_id == current_user.id
+        Document.user_id == current_user.id,
+        Document.organization_id == current_user.organization_id
     ).order_by(Document.uploaded_at.desc()).all()
 
     return {
@@ -303,27 +378,40 @@ def get_my_documents(
     }
 
 
-# Admin endpoint: Retrieve all documents from all users
+
+# Admin endpoint: Retrieve documents belonging to the Admin's organization
 @app.get("/admin/documents")
 def get_all_documents(
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    # Calculate summary metrics
+    organization_id = current_user.organization_id
+
+    # Count regular users in the Admin's organization
     total_users = db.query(User).filter(
+        User.organization_id == organization_id,
         User.role == "user"
     ).count()
 
-    total_documents = db.query(Document).count()
+    # Count documents in the Admin's organization
+    total_documents = db.query(Document).filter(
+        Document.organization_id == organization_id
+    ).count()
 
+    # Calculate total chunks for this organization
     total_chunks = db.query(
         func.coalesce(func.sum(Document.total_chunks), 0)
+    ).filter(
+        Document.organization_id == organization_id
     ).scalar()
 
-    # Retrieve all documents with their owners
+    # Retrieve documents belonging only to this organization
     documents = (
         db.query(Document, User)
         .join(User, Document.user_id == User.id)
+        .filter(
+            Document.organization_id == organization_id
+        )
         .order_by(Document.uploaded_at.desc())
         .all()
     )
@@ -348,6 +436,60 @@ def get_all_documents(
         ]
     }
 
+
+# Admin endpoint: Retrieve all users in the Admin's organization
+@app.get("/admin/users")
+def get_organization_users(
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    organization_id = current_user.organization_id
+
+    users = (
+        db.query(
+            User.id.label("user_id"),
+            User.username,
+            User.email,
+            User.role,
+            func.count(Document.document_id).label("total_documents"),
+            func.coalesce(
+                func.sum(Document.total_chunks), 0
+            ).label("total_chunks")
+        )
+        .outerjoin(
+            Document,
+            (Document.user_id == User.id) &
+            (Document.organization_id == organization_id)
+        )
+        .filter(
+            User.organization_id == organization_id
+        )
+        .group_by(
+            User.id,
+            User.username,
+            User.email,
+            User.role
+        )
+        .order_by(User.id.asc())
+        .all()
+    )
+
+    return {
+        "total_users": len(users),
+        "users": [
+            {
+                "user_id": user.user_id,
+                "username": user.username,
+                "email": user.email,
+                "role": user.role,
+                "total_documents": user.total_documents,
+                "total_chunks": user.total_chunks
+            }
+            for user in users
+        ]
+    }
+
+
 @app.post("/ask")
 def ask_question(
     request: QuestionRequest,
@@ -362,12 +504,21 @@ def ask_question(
             detail="Question cannot be empty."
         )
 
-    # Fetch all documents belonging to the logged-in user
-    documents = db.query(Document).filter(
-        Document.user_id == current_user.id
-    ).all()
+    # Fetch documents according to the user's role
+    if current_user.role.lower() == "admin":
+        # Admin can access all documents within their organization
+        documents = db.query(Document).filter(
+            Document.organization_id == current_user.organization_id
+        ).all()
 
-    # Get document IDs automatically
+    else:
+        # Regular users can access only their own documents within their organization
+        documents = db.query(Document).filter(
+            Document.user_id == current_user.id,
+            Document.organization_id == current_user.organization_id
+        ).all()
+
+    # Get authorized document IDs
     document_ids = [
         document.document_id
         for document in documents
@@ -380,18 +531,76 @@ def ask_question(
         }
 
     try:
+
         result = generate_answer(
             question=question,
             document_ids=document_ids,
             user_id=current_user.id,
+            organization_id=current_user.organization_id,
+            user_role=current_user.role,
             history=request.history,
             n_results=request.n_results,
+            search_type=request.search_type
         )
+
+        # Get organization name from PostgreSQL
+        organization = db.query(Organization).filter(
+            Organization.id == current_user.organization_id
+        ).first()
+
+        organization_name = (
+            organization.name if organization else "N/A"
+        )
+
+        # Add organization information to every source
+        sections = result["sections"]
+
+        for section in sections:
+            sources = section.get("sources", [])
+
+            for source in sources:
+                source["organization_id"] = current_user.organization_id
+                source["organization_name"] = organization_name
+
+        # Collect user IDs from the retrieved sources
+        source_user_ids = {
+            int(source["user_id"])
+            for section in result["sections"]
+            for source in section.get("sources", [])
+            if source.get("user_id") is not None
+        }
+
+        # Retrieve usernames from PostgreSQL
+        users = []
+
+        if source_user_ids:
+            users = db.query(User.id, User.username).filter(
+                User.id.in_(source_user_ids),
+                User.organization_id == current_user.organization_id
+            ).all()
+
+        # Create a user ID -> username mapping
+        username_map = {
+            str(user.id): user.username
+            for user in users
+        }
+
+        # Add username to each source
+        for section in result["sections"]:
+            for source in section.get("sources", []):
+                user_id = source.get("user_id")
+
+                source["username"] = username_map.get(
+                    str(user_id),
+                    "Unknown"
+                )
+
 
         return {
             "answer": result["answer"],
-            "sections": result["sections"]
+            "sections": sections
         }
+
 
     except Exception as exc:
         traceback.print_exc()
@@ -409,9 +618,10 @@ async def update_document(
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    # Find the existing document
+    # Find the existing document within the Admin's organization
     existing_document = db.query(Document).filter(
-        Document.document_id == document_id
+        Document.document_id == document_id,
+        Document.organization_id == current_user.organization_id
     ).first()
 
     if existing_document is None:
@@ -458,33 +668,45 @@ async def update_document(
                 "version": existing_document.version
             }
 
+
         # Only the filename has changed
         metadata_backup = None
-        chromadb_metadata_updated = False
+        weaviate_metadata_update_started = False
 
         try:
-            # Backup existing ChromaDB chunks
-            metadata_backup = backup_document_embeddings(
-                document_id=target_document_id,
-                user_id=target_user_id
-            )
-
-            if not metadata_backup or not metadata_backup.get("ids"):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Document chunks not found in ChromaDB."
-                )
-
-            # Update filename in ChromaDB metadata
-            chromadb_metadata_updated = True
-
-            update_document_metadata(
+            # Step 1: Back up existing Weaviate chunks and vectors
+            metadata_backup = backup_weaviate_document_embeddings(
                 document_id=target_document_id,
                 user_id=target_user_id,
+                organization_id=existing_document.organization_id
+            )
+
+            # Ensure existing chunks were found
+            if not metadata_backup:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Document chunks not found in Weaviate."
+                )
+
+            # Step 2: Update filename in Weaviate
+            weaviate_metadata_update_started = True
+
+            updated_count = update_weaviate_document_metadata(
+                document_id=target_document_id,
+                user_id=target_user_id,
+                organization_id=existing_document.organization_id,
                 filename=file.filename
             )
 
-            # Update filename in PostgreSQL
+            # Ensure all backed-up chunks were updated
+            if updated_count != len(metadata_backup):
+                raise RuntimeError(
+                    f"Filename update incomplete. "
+                    f"Expected {len(metadata_backup)} chunks, "
+                    f"but updated {updated_count}."
+                )
+
+            # Step 3: Update filename in PostgreSQL
             existing_document.filename = file.filename
 
             db.commit()
@@ -498,17 +720,25 @@ async def update_document(
             }
 
         except Exception as e:
+            # Step 4: Roll back PostgreSQL changes
             db.rollback()
 
-            if chromadb_metadata_updated and metadata_backup:
+            # Step 5: Restore original Weaviate data if update started
+            if weaviate_metadata_update_started and metadata_backup:
                 try:
-                    restore_document_embeddings(
+                    restore_weaviate_document_embeddings(
                         document_id=target_document_id,
                         user_id=target_user_id,
+                        organization_id=existing_document.organization_id,
                         backup=metadata_backup
                     )
+
+                    print(
+                        "Original Weaviate document data restored successfully."
+                    )
+
                 except Exception as restore_error:
-                    print("CRITICAL: Filename metadata restoration failed!")
+                    print("CRITICAL: Weaviate restoration failed!")
                     print("Original error:", str(e))
                     print("Restore error:", str(restore_error))
 
@@ -518,16 +748,13 @@ async def update_document(
             raise HTTPException(
                 status_code=500,
                 detail=f"Filename update failed: {str(e)}"
-            )
+            ) from e
+
 
     print("Existing document update required.")
     print("Target document ID:", target_document_id)
     print("Original document owner:", target_user_id)
     print("New filename:", file.filename)
-
-    # print("Target document ID:", target_document_id)
-    # print("Target owner ID:", target_user_id)
-    # print("Is new document:", is_new_document)
 
 
     # Prepare PDF for ingestion
@@ -570,6 +797,7 @@ async def update_document(
             metadata["filename"] = file.filename
             metadata["document_hash"] = new_hash
             metadata["user_id"] = str(target_user_id)
+            metadata["organization_id"] = str(existing_document.organization_id)
 
         # Generate embeddings
         embeddings = create_embeddings(chunks)
@@ -580,34 +808,34 @@ async def update_document(
         print("Image chunks:", len(image_chunks))
         print("Total chunks:", len(chunks))
 
-        # Step 1: Create a backup of the existing ChromaDB chunks
-        backup = backup_document_embeddings(
+
+        # Step 1: Back up existing Weaviate chunks and vectors
+        backup = backup_weaviate_document_embeddings(
             document_id=target_document_id,
-            user_id=target_user_id
+            user_id=target_user_id,
+            organization_id=existing_document.organization_id
         )
 
-        # Ensure the original document chunks exist before updating
-        if not backup or not backup.get("ids"):
+        # Ensure the original document chunks exist
+        if not backup:
             raise HTTPException(
                 status_code=409,
-                detail="Existing document chunks were not found in ChromaDB. Update cancelled."
+                detail="Existing document chunks were not found in Weaviate. Update cancelled."
             )
 
-        # Step 2: Track whether a ChromaDB replacement has started
-        # Set this before calling replace_document_embeddings because
-        # that function could fail after partially modifying ChromaDB.
-        chromadb_update_started = False
+        # Step 2: Track whether Weaviate replacement has started
+        weaviate_update_started = False
 
         try:
+            # Step 3: Replace existing Weaviate embeddings
+            weaviate_update_started = True
 
-            # Step 3: Replace the existing ChromaDB embeddings
-            chromadb_update_started = True
-
-            replace_document_embeddings(
+            replace_weaviate_document_embeddings(
                 document_id=target_document_id,
                 chunks=chunks,
                 embeddings=embeddings,
-                user_id=target_user_id
+                user_id=target_user_id,
+                organization_id=existing_document.organization_id
             )
 
             # Step 4: Update PostgreSQL document information
@@ -620,6 +848,10 @@ async def update_document(
             db.commit()
             db.refresh(existing_document)
 
+            # Update application caches
+            DOCUMENT_CHUNKS.pop(target_document_id, None)
+            DOCUMENT_NAMES[target_document_id] = file.filename
+
             return {
                 "message": "Document updated successfully.",
                 "document_id": existing_document.document_id,
@@ -628,35 +860,41 @@ async def update_document(
                 "version": existing_document.version
             }
 
-
         except Exception as e:
 
             # Step 6: Roll back PostgreSQL changes
             db.rollback()
 
-            # Step 7: Restore original ChromaDB data if replacement started
-            if chromadb_update_started:
-
+            # Step 7: Restore original Weaviate data
+            if weaviate_update_started:
                 try:
-                    restore_document_embeddings(
+                    restore_weaviate_document_embeddings(
                         document_id=target_document_id,
                         user_id=target_user_id,
+                        organization_id=existing_document.organization_id,
                         backup=backup
                     )
 
+                    print("Original Weaviate data restored successfully.")
+
                 except Exception as restore_error:
-                    print("CRITICAL: ChromaDB restoration failed!")
+                    print("CRITICAL: Weaviate restoration failed!")
                     print("Original error:", str(e))
                     print("Restore error:", str(restore_error))
 
             # Step 8: Return the error
             if isinstance(e, HTTPException):
-                raise e
+                raise
 
             raise HTTPException(
                 status_code=500,
-                detail="Document update failed. PostgreSQL rollback was attempted and ChromaDB restoration was attempted."
-            )
+                detail=(
+                    "Document update failed. "
+                    "PostgreSQL rollback was attempted and "
+                    "Weaviate restoration was attempted."
+                )
+            ) from e
+
 
     except HTTPException:
         raise
@@ -668,15 +906,17 @@ async def update_document(
         ) from exc
 
 
+
 @app.delete("/admin/documents/{document_id}")
 async def delete_document_endpoint(
     document_id: str,
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
 ):
-    # Find the document in PostgreSQL
+    # Step 1: Find the document within the Admin's organization
     existing_document = db.query(Document).filter(
-        Document.document_id == document_id
+        Document.document_id == document_id,
+        Document.organization_id == current_user.organization_id
     ).first()
 
     if existing_document is None:
@@ -685,63 +925,77 @@ async def delete_document_endpoint(
             detail="Document not found."
         )
 
-
-    # Get the original document owner
+    # Step 2: Get the original document owner and filename
     target_user_id = existing_document.user_id
-
-    # Preserve filename before deleting the database record
+    target_organization_id = existing_document.organization_id
     target_filename = existing_document.filename
 
     print("Document ID:", document_id)
     print("Original document owner:", target_user_id)
     print("Admin performing deletion:", current_user.id)
 
-
-    # Step 3: Back up existing ChromaDB data
-    backup = backup_document_embeddings(
+    # Step 3: Back up existing Weaviate data
+    backup = backup_weaviate_document_embeddings(
         document_id=document_id,
-        user_id=target_user_id
+        user_id=target_user_id,
+        organization_id=target_organization_id
     )
 
-    print("ChromaDB backup completed.")
-    print("Backed-up chunks:", len(backup.get("ids", [])))
+    # Ensure the original chunks exist
+    if not backup:
+        raise HTTPException(
+            status_code=409,
+            detail="Document chunks were not found in Weaviate. Deletion cancelled."
+        )
 
+    print("Weaviate backup completed.")
+    print("Backed-up chunks:", len(backup))
 
-    # Step 4: Delete document chunks from ChromaDB
-    chromadb_delete_started = False
+    # Step 4: Delete document chunks from Weaviate
+    weaviate_delete_started = False
 
     try:
         # Set this before deletion because deletion could partially succeed
-        chromadb_delete_started = True
+        weaviate_delete_started = True
 
-        deleted_chunks = delete_document(
+        deleted_chunks = delete_weaviate_document(
             document_id=document_id,
-            user_id=target_user_id
+            user_id=target_user_id,
+            organization_id=target_organization_id
         )
 
-        print("Deleted ChromaDB chunks:", deleted_chunks)
+        print("Deleted Weaviate chunks:", deleted_chunks)
+
+        # Verify that all backed-up chunks were deleted
+        if deleted_chunks != len(backup):
+            raise RuntimeError(
+                f"Incomplete Weaviate deletion. "
+                f"Expected {len(backup)} chunks, "
+                f"but deleted {deleted_chunks}."
+            )
 
     except Exception as e:
-        # Restore original ChromaDB data if deletion fails
-        if chromadb_delete_started and backup and backup.get("ids"):
+        # Restore original Weaviate data if deletion fails
+        if weaviate_delete_started:
             try:
-                restore_document_embeddings(
+                restore_weaviate_document_embeddings(
                     document_id=document_id,
                     user_id=target_user_id,
+                    organization_id=target_organization_id,
                     backup=backup
                 )
-                print("ChromaDB data restored successfully.")
+
+                print("Weaviate data restored successfully.")
 
             except Exception as restore_error:
-                print("CRITICAL: ChromaDB restoration failed!")
+                print("CRITICAL: Weaviate restoration failed!")
                 print("Original error:", str(e))
                 print("Restore error:", str(restore_error))
 
         raise HTTPException(
             status_code=500,
-            detail="ChromaDB deletion failed. Restoration was attempted."
-        )
-
+            detail="Weaviate deletion failed. Restoration was attempted."
+        ) from e
 
     # Step 5: Delete document record from PostgreSQL
     try:
@@ -754,33 +1008,35 @@ async def delete_document_endpoint(
         # Roll back PostgreSQL transaction
         db.rollback()
 
-        # Restore ChromaDB data if PostgreSQL deletion fails
-        if backup and backup.get("ids"):
-            try:
-                restore_document_embeddings(
-                    document_id=document_id,
-                    user_id=target_user_id,
-                    backup=backup
-                )
-                print("ChromaDB data restored successfully.")
+        # Restore Weaviate data if PostgreSQL deletion fails
+        try:
+            restore_weaviate_document_embeddings(
+                document_id=document_id,
+                user_id=target_user_id,
+                organization_id=target_organization_id,
+                backup=backup
+            )
 
-            except Exception as restore_error:
-                print("CRITICAL: ChromaDB restoration failed!")
-                print("Original error:", str(e))
-                print("Restore error:", str(restore_error))
+            print("Weaviate data restored successfully.")
+
+        except Exception as restore_error:
+            print("CRITICAL: Weaviate restoration failed!")
+            print("Original error:", str(e))
+            print("Restore error:", str(restore_error))
 
         raise HTTPException(
             status_code=500,
-            detail="PostgreSQL deletion failed. Rollback and ChromaDB restoration were attempted."
-        )
-
+            detail=(
+                "PostgreSQL deletion failed. "
+                "Rollback and Weaviate restoration were attempted."
+            )
+        ) from e
 
     # Step 6: Clear document data from application caches
     DOCUMENT_CHUNKS.pop(document_id, None)
     DOCUMENT_NAMES.pop(document_id, None)
 
     print("Document removed from application caches.")
-
 
     # Step 7: Return successful deletion response
     return {
@@ -789,6 +1045,7 @@ async def delete_document_endpoint(
         "filename": target_filename,
         "deleted_chunks": deleted_chunks
     }
+
 
 
 @app.get("/admin/test")
