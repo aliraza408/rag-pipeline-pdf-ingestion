@@ -3,6 +3,12 @@
 A multi-tenant, AI-powered PDF question-answering application that enables users to upload documents, retrieve relevant information, and generate context-aware answers using Large Language Models (LLMs).
 
 The application combines Retrieval-Augmented Generation (RAG), Weaviate vector database, PostgreSQL, and secure backend authentication to provide document-based question answering with organization-level data isolation and role-based access control.
+- Supports semantic vector search, BM25 keyword search, and hybrid search.
+- Uses hybrid search as the default retrieval strategy.
+- Supports metadata-based filtering by document, user, and organization.
+- Decomposes complex questions into independent questions.
+- Uses conversation history to understand follow-up questions.
+- Generates source-grounded answers with document filenames and page references.
 
 ## Project Overview
 
@@ -20,6 +26,10 @@ The application implements JWT-based authentication, organization-level multi-te
 - Document chunking with configurable chunk sizes and overlap.
 - Embedding generation using Sentence Transformers.
 - PDF image extraction and image chunk processing.
+- Extracts embedded images from PDF documents.
+- Uses Google Gemini to generate descriptions of extracted images.
+- Converts image descriptions into searchable document chunks.
+- Preserves page-level and document-level metadata.
 
 ### 2. Retrieval-Augmented Generation (RAG)
 - Converts document chunks into vector embeddings.
@@ -52,6 +62,10 @@ The application implements JWT-based authentication, organization-level multi-te
 - Document replacement and version management.
 - Admin-authorized document deletion.
 - Organization-level access restrictions.
+- Organization-wide document listing and inspection.
+- View organization users and their document statistics.
+- Document replacement with version tracking.
+- Backup and restoration of Weaviate embeddings during document updates.
 
 ### 6. Interactive User Interface
 - Streamlit-based frontend.
@@ -101,6 +115,33 @@ The application follows a modular architecture that separates frontend interacti
 12. The retrieved context is passed to Google Gemini to generate an answer.
 13. The application returns the generated answer to the user.
 
+## Retrieval Strategies
+
+The application supports three retrieval strategies through the question-answering API.
+
+| Strategy | Description |
+|---|---|
+| Semantic Search | Retrieves document chunks using vector similarity. |
+| BM25 Search | Retrieves relevant chunks using keyword-based ranking. |
+| Hybrid Search | Combines vector similarity and BM25 keyword retrieval. |
+
+Hybrid search is the default retrieval strategy, with a configurable alpha parameter controlling the balance between vector and keyword search.
+
+The application also applies metadata filters to ensure retrieved documents belong to the authorized organization and user scope.
+
+## Organization Onboarding
+
+The application supports organization-based registration and membership.
+
+1. An administrator registers and creates a new organization.
+2. The first administrator is associated with that organization.
+3. A corresponding Weaviate tenant is created using the organization ID.
+4. Regular users can register by selecting an existing organization.
+5. Each user belongs to one organization.
+
+Each organization has an isolated Weaviate tenant, preventing users from accessing another organization's vector data.
+
+Regular users can access their own documents, while administrators can manage documents belonging to users within their organization.
 ## Role-Based Access Control
 
 The application supports two primary roles:
@@ -120,34 +161,45 @@ All protected operations are validated through backend authentication and author
 ## Project Structure
 
 ```text
-rag-project/
+rag-pipeline-pdf-ingestion/
 │
 ├── api/
-│   └── Backend API endpoints
+│   ├── __init__.py
+│   └── routes.py
 │
 ├── auth/
-│   └── Authentication and authorization
+│   ├── __init__.py
+│   ├── auth.py
+│   ├── dependencies.py
+│   ├── routes.py
+│   └── schemas.py
 │
 ├── database/
-│   └── PostgreSQL connection and models
+│   ├── __init__.py
+│   ├── connection.py
+│   └── models.py
 │
 ├── frontend/
-│   └── Streamlit frontend components
+│   ├── __init__.py
+│   └── main.py
 │
 ├── organization/
-│   └── Organization management
+│   ├── __init__.py
+│   └── routes.py
 │
 ├── rag/
-│   └── RAG pipeline, Weaviate integration,
-│       document ingestion and processing
+│   ├── __init__.py
+│   ├── chunking.py
+│   ├── embedding.py
+│   ├── generation.py
+│   ├── image_processing.py
+│   ├── ingestion.py
+│   └── weaviate_vector_store.py
 │
 ├── data/
-│   └── Application data and retained backups
-│
-├── .env
 ├── .gitignore
-├── main.py
-├── api.py
+├── README.md
+├── requirements.txt
 └── create_tables.py
 ```
 
@@ -185,13 +237,27 @@ source venv/bin/activate
 
 ### 3. Install Dependencies
 
-Install the Python dependencies required by the application in your virtual environment.
+Install the required Python packages:
+
+
+pip install -r requirements.txt
+
+
+For Weaviate, document the actual local connection:
+
 
 ### 4. Configure Weaviate
 
-Set up and run your Weaviate instance.
+The application uses a locally hosted Weaviate instance.
 
-Configure the application to connect to the Weaviate instance using the appropriate connection settings.
+The current application configuration expects:
+
+- REST API: `localhost:8080`
+- gRPC API: `localhost:50051`
+
+Start a compatible Weaviate instance using Docker before launching the backend.
+
+Ensure that both ports are accessible from the application.
 
 ### 5. Configure Environment Variables
 
@@ -211,22 +277,79 @@ Add your own values for:
 
 Configure your PostgreSQL database connection and execute the database table creation script:
 
-```bash
 python create_tables.py
-```
 
 ### 7. Run the Application
 
-Start the FastAPI backend and Streamlit frontend using their respective application entry points.
+Start the FastAPI backend:
 
-FastAPI provides interactive API documentation through Swagger UI at:
+uvicorn api.routes:app --reload
 
-```text
-http://localhost:8000/docs
-```
+## 8. API Documentation
 
-Refer to the application entry points and configuration for the exact startup commands.
+These entry points match the current published code.
 
+---
+
+### 1. Additional improvements worth planning
+
+I found a few implementation details that are not necessarily README defects, but should be considered before presenting the repository as production-ready.
+
+| Area | Finding | Recommendation |
+|---|---|---|
+| Database migrations | `create_tables.py` uses SQLAlchemy `create_all()` | Add Alembic for future schema migrations. |
+| Weaviate lifecycle | Client connects at module import | Consider managing connection through FastAPI lifespan. |
+| Retrieval scalability | Several document operations use a 10,000-object limit | Implement pagination for large documents. |
+| Upload validation | API currently validates PDF extensions and empty files | Add size limits and stronger file validation. |
+| Image storage | Image paths depend on a relative directory | Use an absolute path based on the project directory. |
+| Gemini credentials | Two environment-variable names are used | Standardize on one variable. |
+| API validation | `n_results` has no explicit range constraint | Add sensible minimum and maximum values. |
+
+These should go into a future technical-improvement plan, not be described as already implemented.
+
+### 2. My final recommendation
+
+<box border radius="lg" padding={3} gap={3}>
+  <title size="lg">README update priorities</title>
+  <row align="center" justify="between">
+    - Correct project structure**
+    <badge color="danger">Required</badge>
+  </row>
+  <row align="center" justify="between">
+    **Exact installation and startup commands**
+    <badge color="danger">Required</badge>
+  </row>
+  <row align="center" justify="between">
+    **Semantic, BM25 and hybrid retrieval**
+    <badge color="success">Add</badge>
+  </row>
+  <row align="center" justify="between">
+    **Image understanding and source attribution**
+    <badge color="success">Add</badge>
+  </row>
+  <row align="center" justify="between">
+    **Organization onboarding**
+    <badge color="success">Add</badge>
+  </row>
+  <row align="center" justify="between">
+    **Weaviate architecture details**
+    <badge color="success">Add</badge>
+  </row>
+  <row align="center" justify="between">
+    **Environment variable reference**
+    <badge color="success">Add</badge>
+  </row>
+  <row align="center" justify="between">
+    **Future technical improvements**
+    <badge color="info">Plan separately</badge>
+  </row>
+</box>
+
+**One important distinction:** The current README is already a reasonable project overview. The biggest improvement is making it a genuine developer setup guide, with an accurate project structure and reproducible installation instructions.
+
+My suggestion is to update the README in one dedicated documentation commit. I have not changed your GitHub repository.
+
+I can prepare the complete revised README as one ready-to-publish document, incorporating these additions and corrections without changing your application code.
 ## Future Enhancements
 
 - Explore OpenSearch for structured and unstructured data retrieval.
