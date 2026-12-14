@@ -1,10 +1,15 @@
 import json
 import re
-
+import os
+from dotenv import load_dotenv
 from langchain_google_genai import ChatGoogleGenerativeAI
 from sentence_transformers import SentenceTransformer
 
-from rag.chromadb_vector_store import collection
+from rag.weaviate_vector_store import (
+    search_similar_chunks,
+    search_bm25_chunks,
+    search_hybrid_chunks
+)
 
 
 # ---------- MODELS ----------
@@ -12,8 +17,14 @@ from rag.chromadb_vector_store import collection
 # gemini-3.6-flash
 # gemini-3.5-flash-lite
 # gemini-3.1-flash-lite
+load_dotenv()
 
-llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+# llm = ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite")
+llm = ChatGoogleGenerativeAI(
+    model="gemini-3.5-flash-lite",
+    google_api_key=GOOGLE_API_KEY
+)
 embedding_model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
 
@@ -114,12 +125,15 @@ def get_sources(chunks, evidence_ids):
         source = {
             "id": chunk["chunk_id"],
             "filename": (
-                metadata.get("filename")
-                or metadata.get("source")
+                    metadata.get("filename")
+                    or metadata.get("source")
             ),
             "page_number": metadata.get("page_number"),
             "content_type": metadata.get("content_type", "unknown"),
             "document_id": metadata.get("document_id"),
+
+            # Document owner information
+            "user_id": metadata.get("user_id"),
         }
 
         if metadata.get("table_id") is not None:
@@ -131,31 +145,63 @@ def get_sources(chunks, evidence_ids):
 
 
 # ---------- INDIVIDUAL QUESTION ANSWERING ----------
-def generate_single_answer(question, document_ids, user_id, n_results=5):
+def generate_single_answer(question, document_ids, user_id, organization_id, user_role, n_results=5, search_type="hybrid"):
     """
     Retrieve relevant chunks and generate an answer
     for one independent question.
     """
 
-    query_embedding = embedding_model.encode(question).tolist()
+    # Normalize and validate the selected search method.
+    search_type = search_type.lower().strip()
 
-    results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=n_results,
-        where={
-            "$and": [
-                {"document_id": {"$in": document_ids}},
-                {"user_id": str(user_id)}
-            ]
-        },
-        include=["documents", "metadatas"],
-    )
+    if search_type not in ["semantic", "bm25", "hybrid"]:
+        raise ValueError(
+            "Invalid search_type. Choose semantic, bm25, or hybrid."
+        )
 
-    documents = results.get("documents", [[]])[0]
-    metadatas = results.get("metadatas", [[]])[0]
-    chunk_ids = results.get("ids", [[]])[0]
+    # Generate an embedding only when required.
+    query_embedding = None
 
-    if not documents:
+    if search_type in ["semantic", "hybrid"]:
+        query_embedding = embedding_model.encode(question).tolist()
+
+    # Select the appropriate retrieval method.
+    if search_type == "semantic":
+
+        results = search_similar_chunks(
+            query_embedding=query_embedding,
+            document_ids=document_ids,
+            user_id=user_id,
+            organization_id=organization_id,
+            user_role=user_role,
+            limit=n_results
+        )
+
+    elif search_type == "bm25":
+
+        results = search_bm25_chunks(
+            query=question,
+            document_ids=document_ids,
+            user_id=user_id,
+            organization_id=organization_id,
+            user_role=user_role,
+            limit=n_results
+        )
+
+    else:
+
+        results = search_hybrid_chunks(
+            query=question,
+            query_embedding=query_embedding,
+            document_ids=document_ids,
+            user_id=user_id,
+            organization_id=organization_id,
+            user_role=user_role,
+            limit=n_results,
+            alpha=0.5
+        )
+
+    if not results:
         return {
             "question": question,
             "answer": "I couldn't find relevant information in your uploaded documents.",
@@ -165,16 +211,14 @@ def generate_single_answer(question, document_ids, user_id, n_results=5):
     # Prepare retrieved chunks with temporary evidence IDs.
     chunks = []
 
-    for index, (chunk_id, document, metadata) in enumerate(
-        zip(chunk_ids, documents, metadatas),
-        start=1
-    ):
+    for index, result in enumerate(results, start=1):
         chunks.append({
             "evidence_id": f"C{index}",
-            "chunk_id": chunk_id,
-            "text": document,
-            "metadata": metadata or {}
+            "chunk_id": result["chunk_id"],
+            "text": result["content"],
+            "metadata": result.get("metadata", {})
         })
+
 
     context = "\n\n".join(
         f"[{chunk['evidence_id']}]\n"
@@ -281,7 +325,7 @@ def generate_single_answer(question, document_ids, user_id, n_results=5):
 
 
 # ---------- MAIN ANSWER GENERATION ----------
-def generate_answer(question, document_ids, user_id, history=None, n_results=5):
+def generate_answer(question, document_ids, user_id, organization_id, user_role, history=None, n_results=5, search_type="hybrid"):
     """
     Decompose combined questions, retrieve independently,
     and return individual answers with their own sources.
@@ -298,7 +342,10 @@ def generate_answer(question, document_ids, user_id, history=None, n_results=5):
             question=sub_question,
             document_ids=document_ids,
             user_id=user_id,
-            n_results=n_results
+            organization_id=organization_id,
+            user_role=user_role,
+            n_results=n_results,
+            search_type = search_type
         )
 
         sections.append(section)
