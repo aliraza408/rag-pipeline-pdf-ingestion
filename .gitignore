@@ -15,6 +15,3 @@ __pycache__/
 
 # Log files
 *.log
-
-# ChromaDB data
-data/chroma_data/
