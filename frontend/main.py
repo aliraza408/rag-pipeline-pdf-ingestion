@@ -5,7 +5,7 @@ import requests
 import streamlit as st
 
 from datetime import datetime
-
+import time
 
 # ---------- CONFIG ----------
 st.set_page_config(
@@ -33,6 +33,11 @@ defaults = {
     "user_selected_document": None,
     "user_document_chunks": None,
     "user_chunks_initialized": False,
+    "registration_type": None,
+    "admin_registration_step": 1,
+    "organizations": [],
+    "auth_page": "Login",
+    "registration_message": None,
 }
 
 for key, value in defaults.items():
@@ -315,6 +320,18 @@ def fetch_all_documents():
     return response.json()
 
 
+# Retrieves all users in the Admin's organization
+def fetch_organization_users():
+    response = requests.get(
+        f"{API_BASE_URL}/admin/users",
+        headers=get_auth_headers(),
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    return response.json()
+
 #Retrieves the extracted content of one selected document
 def fetch_document_chunks(document_id):
     response = requests.get(
@@ -382,6 +399,17 @@ def get_api_error(response, fallback):
         return response.json().get("detail", fallback)
     except (ValueError, AttributeError):
         return fallback
+
+
+def fetch_organizations():
+    response = requests.get(
+        f"{API_BASE_URL}/organizations/",
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    return response.json()
 
 
 # ---------- ADMIN UPDATE DOCUMENT DIALOG ----------
@@ -526,6 +554,7 @@ with st.container(key="auth_screen_ui"):
 
         # ---------- LOGIN ----------
         with login_tab:
+
             with st.form("login_form"):
                 st.subheader("Login to your account")
 
@@ -594,79 +623,329 @@ with st.container(key="auth_screen_ui"):
 
         # ---------- REGISTRATION ----------
         with register_tab:
-            with st.form("register_form"):
-                st.subheader("Create a new account")
 
-                username = st.text_input(
-                    "Username",
-                    placeholder="Enter username"
-                )
+            # First screen: Choose registration type
+            if st.session_state.registration_type is None:
 
-                register_email = st.text_input(
-                    "Email",
-                    placeholder="Enter email"
-                )
+                st.subheader("Create your account")
+                st.caption("Choose how you want to register.")
 
-                register_password = st.text_input(
-                    "Password",
-                    type="password",
-                    placeholder="Minimum 8 characters"
-                )
+                admin_col, user_col = st.columns(2)
 
-                confirm_password = st.text_input(
-                    "Confirm Password",
-                    type="password",
-                    placeholder="Confirm your password"
-                )
-
-                register_clicked = st.form_submit_button(
-                    "Create Account",
-                    type="primary",
-                    use_container_width=True
-                )
-
-            if register_clicked:
-
-                if not all([
-                    username.strip(),
-                    register_email.strip(),
-                    register_password,
-                    confirm_password
-                ]):
-                    st.error("Please fill in all fields.")
-
-                elif register_password != confirm_password:
-                    st.error("Passwords do not match.")
-
-                elif len(register_password) < 8:
-                    st.error("Password must contain at least 8 characters.")
-
-                else:
-                    try:
-                        response = requests.post(
-                            f"{API_BASE_URL}/auth/register",
-                            json={
-                                "username": username.strip(),
-                                "email": register_email.strip(),
-                                "password": register_password
-                            },
-                            timeout=REQUEST_TIMEOUT
+                with admin_col:
+                    with st.container(border=True):
+                        st.subheader("Create Organization")
+                        st.caption(
+                            "Create a new organization and become its Admin."
                         )
 
-                        response.raise_for_status()
+                        if st.button(
+                            "Continue as Admin",
+                            type="primary",
+                            use_container_width=True,
+                            key="select_admin_registration"
+                        ):
+                            st.session_state.registration_type = "admin"
+                            st.session_state.admin_registration_step = 1
+                            st.rerun()
 
-                        st.success(
-                            "Account created successfully! "
-                            "Please log in using your credentials."
+                with user_col:
+                    with st.container(border=True):
+                        st.subheader("Join Organization")
+                        st.caption(
+                            "Create an account and join an existing organization."
                         )
 
-                    except requests.RequestException as exc:
-                        detail = "Registration failed. Please try again."
+                        if st.button(
+                            "Continue as User",
+                            use_container_width=True,
+                            key="select_user_registration"
+                        ):
+                            st.session_state.registration_type = "user"
+                            st.rerun()
 
-                        if exc.response is not None:
-                            detail = get_api_error(exc.response, detail)
+            # ---------- ADMIN REGISTRATION ----------
+            elif st.session_state.registration_type == "admin":
 
-                        st.error(detail)
+                st.subheader("Create Organization")
+                st.caption("Register as the first Admin of your organization.")
+
+                if st.button(
+                    "← Back to registration options",
+                    key="admin_back_to_options"
+                ):
+                    st.session_state.registration_type = None
+                    st.session_state.admin_registration_step = 1
+                    st.rerun()
+
+                # Admin Step 1: Personal details
+                if st.session_state.admin_registration_step == 1:
+
+                    st.markdown("**Step 1: Personal Details**")
+
+                    with st.form("admin_personal_details_form"):
+
+                        admin_username = st.text_input(
+                            "Username",
+                            placeholder="Enter your name",
+                            key="admin_username"
+                        )
+
+                        admin_email = st.text_input(
+                            "Email",
+                            placeholder="Enter your email",
+                            key="admin_email"
+                        )
+
+                        admin_password = st.text_input(
+                            "Password",
+                            type="password",
+                            placeholder="Minimum 8 characters",
+                            key="admin_password"
+                        )
+
+                        admin_confirm_password = st.text_input(
+                            "Confirm Password",
+                            type="password",
+                            placeholder="Confirm your password",
+                            key="admin_confirm_password"
+                        )
+
+                        next_clicked = st.form_submit_button(
+                            "Next",
+                            type="primary",
+                            use_container_width=True
+                        )
+
+                    if next_clicked:
+
+                        if not all([
+                            admin_username.strip(),
+                            admin_email.strip(),
+                            admin_password,
+                            admin_confirm_password
+                        ]):
+                            st.error("Please fill in all fields.")
+
+                        elif len(admin_username.strip()) < 3:
+                            st.error("Username must contain at least 3 characters.")
+
+                        elif len(admin_password) < 8:
+                            st.error("Password must contain at least 8 characters.")
+
+                        elif admin_password != admin_confirm_password:
+                            st.error("Passwords do not match.")
+
+                        else:
+                            st.session_state.admin_registration_step = 2
+                            st.rerun()
+
+                # Admin Step 2: Organization details
+                elif st.session_state.admin_registration_step == 2:
+
+                    st.markdown("**Step 2: Organization Details**")
+
+                    with st.form("admin_organization_form"):
+
+                        organization_name = st.text_input(
+                            "Company / Organization Name",
+                            placeholder="Enter your company name",
+                            key="admin_organization_name"
+                        )
+
+                        back_col, register_col = st.columns(2)
+
+                        with back_col:
+                            back_clicked = st.form_submit_button(
+                                "Back",
+                                use_container_width=True
+                            )
+
+                        with register_col:
+                            register_admin_clicked = st.form_submit_button(
+                                "Register",
+                                type="primary",
+                                use_container_width=True
+                            )
+
+                    if back_clicked:
+                        st.session_state.admin_registration_step = 1
+                        st.rerun()
+
+                    if register_admin_clicked:
+
+                        if len(organization_name.strip()) < 2:
+                            st.error(
+                                "Organization name must contain at least 2 characters."
+                            )
+
+                        else:
+                            try:
+                                with st.spinner("Creating your organization..."):
+
+                                    response = requests.post(
+                                        f"{API_BASE_URL}/auth/register/admin",
+                                        json={
+                                            "username": st.session_state.admin_username.strip(),
+                                            "email": st.session_state.admin_email.strip(),
+                                            "password": st.session_state.admin_password,
+                                            "organization_name": organization_name.strip()
+                                        },
+                                        timeout=REQUEST_TIMEOUT
+                                    )
+
+                                    response.raise_for_status()
+
+                                st.session_state.registration_type = None
+                                st.session_state.admin_registration_step = 1
+
+                                st.success("Account created successfully")
+                                time.sleep(2)
+                                st.session_state.registration_type = None
+                                st.session_state.admin_registration_step = 1
+                                st.rerun()
+
+                                st.session_state.registration_type = None
+                                st.session_state.admin_registration_step = 1
+
+                            except requests.RequestException as exc:
+
+                                detail = "Admin registration failed. Please try again."
+
+                                if exc.response is not None:
+                                    detail = get_api_error(exc.response, detail)
+
+                                st.error(detail)
+
+            # ---------- USER REGISTRATION ----------
+            elif st.session_state.registration_type == "user":
+
+                st.subheader("Join Organization")
+                st.caption("Create your account and select your organization.")
+
+                if st.button(
+                    "← Back to registration options",
+                    key="user_back_to_options"
+                ):
+                    st.session_state.registration_type = None
+                    st.rerun()
+
+                try:
+                    organizations = fetch_organizations()
+
+                    if not organizations:
+                        st.warning(
+                            "No organizations are currently available."
+                        )
+
+                    else:
+                        organization_options = {
+                            organization["id"]: organization["name"]
+                            for organization in organizations
+                        }
+
+                        with st.form("user_registration_form"):
+
+                            user_username = st.text_input(
+                                "Username",
+                                placeholder="Enter your name"
+                            )
+
+                            user_email = st.text_input(
+                                "Email",
+                                placeholder="Enter your email"
+                            )
+
+                            user_password = st.text_input(
+                                "Password",
+                                type="password",
+                                placeholder="Minimum 8 characters"
+                            )
+
+                            user_confirm_password = st.text_input(
+                                "Confirm Password",
+                                type="password",
+                                placeholder="Confirm your password"
+                            )
+
+                            selected_organization_id = st.selectbox(
+                                "Select Organization",
+                                options=list(organization_options.keys()),
+                                format_func=lambda org_id: organization_options[org_id]
+                            )
+
+                            register_user_clicked = st.form_submit_button(
+                                "Create Account",
+                                type="primary",
+                                use_container_width=True
+                            )
+
+                        if register_user_clicked:
+
+                            if not all([
+                                user_username.strip(),
+                                user_email.strip(),
+                                user_password,
+                                user_confirm_password
+                            ]):
+                                st.error("Please fill in all fields.")
+
+                            elif len(user_username.strip()) < 3:
+                                st.error(
+                                    "Username must contain at least 3 characters."
+                                )
+
+                            elif len(user_password) < 8:
+                                st.error(
+                                    "Password must contain at least 8 characters."
+                                )
+
+                            elif user_password != user_confirm_password:
+                                st.error("Passwords do not match.")
+
+                            else:
+                                try:
+                                    with st.spinner("Creating your account..."):
+
+                                        response = requests.post(
+                                            f"{API_BASE_URL}/auth/register/user",
+                                            json={
+                                                "username": user_username.strip(),
+                                                "email": user_email.strip(),
+                                                "password": user_password,
+                                                "organization_id": selected_organization_id
+                                            },
+                                            timeout=REQUEST_TIMEOUT
+                                        )
+
+                                        response.raise_for_status()
+
+                                    st.session_state.registration_type = None
+
+                                    st.success("Account created successfully")
+                                    time.sleep(2)
+                                    st.session_state.registration_type = None
+                                    st.rerun()
+
+                                    st.session_state.registration_type = None
+
+                                except requests.RequestException as exc:
+
+                                    detail = "User registration failed. Please try again."
+
+                                    if exc.response is not None:
+                                        detail = get_api_error(exc.response, detail)
+
+                                    st.error(detail)
+
+                except requests.RequestException as exc:
+
+                    detail = "Could not retrieve organizations from the API."
+
+                    if exc.response is not None:
+                        detail = get_api_error(exc.response, detail)
+
+                    st.error(detail)
 
         st.stop()
 
@@ -690,7 +969,10 @@ with st.sidebar:
     ]
 
     if current_user["role"].lower() == "admin":
-        navigation_options.append("All Documents")
+        navigation_options.extend([
+            "All Documents",
+            "Users"
+        ])
 
     # Reset selection if it is not available for the current role
     if st.session_state.get("selected_page") not in navigation_options:
@@ -904,6 +1186,22 @@ if selected_page == "PDF Question Answering":
 
                                             st.caption(
                                                 f"Document ID: {source.get('document_id') or 'N/A'}"
+                                            )
+
+                                            st.caption(
+                                                f"Username: {source.get('username') or 'N/A'}"
+                                            )
+
+                                            st.caption(
+                                                f"User ID: {source.get('user_id') or 'N/A'}"
+                                            )
+
+                                            st.caption(
+                                                f"Organization Name: {source.get('organization_name') or 'N/A'}"
+                                            )
+
+                                            st.caption(
+                                                f"Organization ID: {source.get('organization_id') or 'N/A'}"
                                             )
 
                                             if index < len(sources):
@@ -1384,7 +1682,7 @@ elif selected_page == "My Documents":
 
 
 
-else:
+elif selected_page == "All Documents":
     # ---------- ADMIN: ALL DOCUMENTS ----------
     st.title("All Documents")
     st.caption("View and manage documents uploaded by all users.")
@@ -1622,10 +1920,14 @@ else:
                                         )
 
                                     if update_clicked:
+                                        st.session_state["admin_delete_target"] = None
+
                                         st.session_state["admin_update_target"] = selected_document_id
                                         st.session_state["admin_update_dialog_id"] += 1
 
                                     if delete_clicked:
+                                        st.session_state["admin_update_target"] = None
+
                                         st.session_state["admin_delete_target"] = selected_document_id
 
                                     # ---------- VIEW SELECTED DOCUMENT ----------
@@ -1738,3 +2040,142 @@ else:
             if details:
                 st.divider()
                 render_chunk_inspector(details["chunks"])
+
+
+elif selected_page == "Users":
+
+    st.title("Organization Users")
+    st.caption("View all registered members of your organization.")
+
+    try:
+        with st.spinner("Loading organization users..."):
+            result = fetch_organization_users()
+
+        users = result.get("users", [])
+
+        # Calculate registered users and admins
+        total_registered_users = sum(
+            1 for user in users
+            if user.get("role", "").lower() == "user"
+        )
+
+        total_registered_admins = sum(
+            1 for user in users
+            if user.get("role", "").lower() == "admin"
+        )
+
+        # Summary metrics
+        metric_col1, metric_col2 = st.columns(2)
+
+        with metric_col1:
+            st.metric(
+                "Total Registered Users",
+                total_registered_users
+            )
+
+        with metric_col2:
+            st.metric(
+                "Total Registered Admins",
+                total_registered_admins
+            )
+
+        st.divider()
+
+        if not users:
+            st.info("No registered users found in your organization.")
+
+        else:
+            st.subheader("Registered Members")
+
+            # Search and role filter
+            search_col, filter_col = st.columns([3, 1])
+
+            with search_col:
+                search_query = st.text_input(
+                    "Search Users",
+                    placeholder="Search by username, email or ID...",
+                    key="organization_user_search"
+                ).strip().lower()
+
+            with filter_col:
+                selected_role = st.selectbox(
+                    "Filter by Role",
+                    options=["All", "Admins", "Users"],
+                    key="organization_user_role_filter"
+                )
+
+            # Apply search and role filters
+            filtered_users = [
+                user for user in users
+                if (
+                           search_query in user.get("username", "").lower()
+                           or search_query in user.get("email", "").lower()
+                           or search_query in str(user.get("user_id", ""))
+                   )
+                   and (
+                           selected_role == "All"
+                           or (
+                                   selected_role == "Admins"
+                                   and user.get("role", "").lower() == "admin"
+                           )
+                           or (
+                                   selected_role == "Users"
+                                   and user.get("role", "").lower() == "user"
+                           )
+                   )
+            ]
+
+            st.caption(
+                f"Showing {len(filtered_users)} of {len(users)} users"
+            )
+
+            user_rows = [
+                {
+                    "User ID": user.get("user_id"),
+                    "Username": user.get("username"),
+                    "Email": user.get("email"),
+                    "Role": user.get("role"),
+                    "Total Documents": user.get("total_documents", 0),
+                    "Total Chunks": user.get("total_chunks", 0)
+                }
+                for user in filtered_users
+            ]
+
+            if user_rows:
+                st.dataframe(
+                    user_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    height=450,
+                    column_config={
+                        "User ID": st.column_config.NumberColumn(
+                            "User ID"
+                        ),
+                        "Username": st.column_config.TextColumn(
+                            "Username"
+                        ),
+                        "Email": st.column_config.TextColumn(
+                            "Email"
+                        ),
+                        "Role": st.column_config.TextColumn(
+                            "Role"
+                        ),
+                        "Total Documents": st.column_config.NumberColumn(
+                            "Total Documents"
+                        ),
+                        "Total Chunks": st.column_config.NumberColumn(
+                            "Total Chunks"
+                        )
+                    }
+                )
+
+            else:
+                st.info("No users match your search.")
+
+    except requests.RequestException as exc:
+        detail = "Could not load organization users."
+
+        if exc.response is not None:
+            detail = get_api_error(exc.response, detail)
+
+        st.error(detail)
